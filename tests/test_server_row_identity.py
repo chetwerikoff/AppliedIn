@@ -1049,11 +1049,11 @@ def test_release_freed_heap_is_safe_on_this_platform():
 # --- Issue #438: the employer comes from the posting, never the vendor host ---
 
 SHARED_HOST_ROWS = [
-    ("https://umo.bamboohr.com/careers/114", "UMO"),
-    ("https://caribou.breezy.hr/p/cc01a3937d39-senior-product-manager-ai", "Caribou"),
-    ("https://mozaik.homerun.co/delivery-manager-ai/en_GB", "Mozaik"),
-    ("https://join.pmicareers.com/gb/en/job/PMIPMIGB35450EXTERNALENGB/Senior-Manager",
-     "Philip Morris International"),
+    ("https://example-co.bamboohr.com/careers/7", "Example Co"),
+    ("https://example-labs.breezy.hr/p/0a1b2c3d4e5f-senior-platform-engineer", "Example Labs"),
+    ("https://example-works.homerun.co/platform-engineer/en_GB", "Example Works"),
+    ("https://join.examplecareers.com/gb/en/job/EXAMPLEGB00001EXTERNALENGB/Senior-Manager",
+     "Example Holdings International"),
 ]
 
 
@@ -1077,24 +1077,24 @@ def test_shared_ats_host_row_takes_posting_employer(env, url, employer):
 
 
 def test_multi_part_cctld_host_never_yields_com(env):
-    env.reader.company = "Michael Page Vietnam"
-    url = "https://www.michaelpage.com.vn/job-detail/head-customer-delivery-ai-platform/ref/jn-112026-7147061"
+    env.reader.company = "Example Staffing Vietnam"
+    url = "https://www.example-staffing.com.vn/job-detail/head-customer-operations-platform/ref/jn-000000-0000001"
     result = _apply(env, url).json()
-    assert result["ok"] is True and result["company"] == "Michael Page Vietnam"
+    assert result["ok"] is True and result["company"] == "Example Staffing Vietnam"
     env.reader.company = ""
-    other = _apply(env, url.replace("jn-112026-7147061", "jn-112026-0000001")).json()
+    other = _apply(env, url.replace("jn-000000-0000001", "jn-000000-0000002")).json()
     assert other["company"] not in {"Com", "Vn", "Co"}
 
 
 def test_short_link_resolves_to_greenhouse_tenant_and_api_employer(env, monkeypatch):
-    target = "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009"
+    target = "https://job-boards.greenhouse.io/examplesports/jobs/4400000002?gh_jid=4400000002"
     monkeypatch.setattr(server, "_resolve_short_link", lambda url: target)
-    env.reader.api_company = "Fanatics Inc."
+    env.reader.api_company = "Example Sports Inc."
     result = _apply(env, "https://grnh.se/abc123").json()
     assert result["ok"] is True
     row = env.tracking.rows[result["pk"]]
     assert row["ats"] == "greenhouse"
-    assert row["company"] == "Fanatics Inc." and row["company"] != "Fanaticsinc"
+    assert row["company"] == "Example Sports Inc." and row["company"] != "Examplesports"
     assert row["jd_url"] == target
     assert env.reader.calls == [target]
 
@@ -1108,24 +1108,24 @@ def test_short_link_that_does_not_resolve_names_no_employer(env, monkeypatch):
 
 
 def test_greenhouse_gh_jid_embed_employer_from_api(env):
-    env.reader.api_company = "DT One"
-    url = "https://www.dtone.com/careers/apply?gh_jid=8034456003"
+    env.reader.api_company = "Example Telecom"
+    url = "https://www.example-telecom.com/careers/apply?gh_jid=4400000001"
     result = _apply(env, url).json()
-    assert result["ok"] is True and result["company"] == "DT One"
-    assert env.tracking.rows[result["pk"]]["company"] == "DT One"
+    assert result["ok"] is True and result["company"] == "Example Telecom"
+    assert env.tracking.rows[result["pk"]]["company"] == "Example Telecom"
 
 
 def test_ashby_org_slug_with_dot_resolves_and_employer_is_not_the_domain(env):
-    env.reader.company = "Taxfix"
-    url = "https://jobs.ashbyhq.com/taxfix.com/0ddec5b3-a847-4bd1-aedf-b7a2a466f7e8"
+    env.reader.company = "Example Tax"
+    url = "https://jobs.ashbyhq.com/example-tax.com/11111111-2222-4333-8444-555555555555"
     result = _apply(env, url).json()
-    assert result["ok"] is True and result["company"] == "Taxfix"
+    assert result["ok"] is True and result["company"] == "Example Tax"
     row = env.tracking.rows[result["pk"]]
-    assert row["ats"] == "ashby" and "taxfix.com" in row["job_id"]
+    assert row["ats"] == "ashby" and "example-tax.com" in row["job_id"]
     # No employer from the page or API: the label is the slug's first part.
     env.reader.company = ""
-    other = _apply(env, url.replace("0ddec5b3", "1ddec5b3")).json()
-    assert other["company"] == "Taxfix"
+    other = _apply(env, url.replace("11111111", "22222222")).json()
+    assert other["company"] == "Example Tax"
 
 
 def test_dotted_slug_is_ashby_only(env):
@@ -1134,13 +1134,13 @@ def test_dotted_slug_is_ashby_only(env):
 
 
 def test_existing_row_is_not_rekeyed_and_conflict_stays(env):
-    url = "https://caribou.breezy.hr/p/cc01a3937d39-senior-product-manager-ai"
+    url = "https://example-labs.breezy.hr/p/0a1b2c3d4e5f-senior-platform-engineer"
     identity = server._manual_role_identity(url)
     # A row written before the fix carries the vendor label as its company.
     old = JobRecord(company="Breezy", job_id=identity["job_id"], title="Old",
                     jd_url=url, jd_text="old", ats="custom")
     assert env.tracking.put_new(old)
-    env.reader.company = "Caribou"
+    env.reader.company = "Example Labs"
     again = _apply(env, url).json()
     assert again == {"ok": False, "error": "employer_identity_conflict"}
     assert list(env.tracking.rows) == [old.pk]
@@ -1148,12 +1148,12 @@ def test_existing_row_is_not_rekeyed_and_conflict_stays(env):
 
 
 def test_api_employer_never_overrides_a_stored_company(env):
-    url = "https://boards.greenhouse.io/fanaticsinc/jobs/4457595009"
+    url = "https://boards.greenhouse.io/examplesports/jobs/4400000002"
     env.reader.company = ""
     first = _apply(env, url).json()
     assert first["ok"] is True
     stored = env.tracking.rows[first["pk"]]["company"]
-    env.reader.api_company = "Fanatics Inc."
+    env.reader.api_company = "Example Sports Inc."
     again = _apply(env, url).json()
     assert again["ok"] is True and again["status"] == "existing"
     assert env.tracking.rows[first["pk"]]["company"] == stored
@@ -1177,11 +1177,11 @@ def test_resolve_short_link_follows_only_grnh_se_to_https_employer_page(monkeypa
         def get(self, url):
             seen.append(url)
             return SimpleNamespace(url=httpx.URL(
-                "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009"))
+                "https://job-boards.greenhouse.io/examplesports/jobs/4400000002?gh_jid=4400000002"))
 
     monkeypatch.setattr(httpx, "Client", Client)
     assert server._resolve_short_link("https://grnh.se/abc123") == (
-        "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009")
+        "https://job-boards.greenhouse.io/examplesports/jobs/4400000002?gh_jid=4400000002")
     other = "https://careers.example-co.com/jobs/role-17"
     assert server._resolve_short_link(other) == other
     assert seen == ["https://grnh.se/abc123"]
@@ -1205,3 +1205,35 @@ def test_resolve_short_link_failure_keeps_the_original_url(monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", Client)
     assert server._resolve_short_link("https://grnh.se/abc123") == "https://grnh.se/abc123"
+
+
+def test_short_link_stored_row_is_found_before_resolution_and_stays_protected(env, monkeypatch):
+    short = "https://grnh.se/abc123"
+    target = "https://job-boards.greenhouse.io/examplesports/jobs/4400000002?gh_jid=4400000002"
+    monkeypatch.setattr(server, "_resolve_short_link", lambda url: target)
+    identity = server._manual_role_identity(short)
+    held = JobRecord(company="Example Sports Inc.", job_id=identity["job_id"], title="Old",
+                     jd_url=short, jd_text="old", ats="custom")
+    assert env.tracking.put_new(held)
+    env.tracking.rows[held.pk]["submit_hold"] = True
+    env.reader.api_company = "Example Sports Inc."
+    result = _apply(env, short).json()
+    assert result == {"ok": False,
+                      "error": "possible submission; check the employer portal before retrying"}
+    assert list(env.tracking.rows) == [held.pk]  # no second row for the resolved posting
+    assert env.reader.calls == []
+
+
+def test_short_link_matching_two_different_rows_is_ambiguous(env, monkeypatch):
+    short = "https://grnh.se/abc123"
+    target = "https://job-boards.greenhouse.io/examplesports/jobs/4400000002"
+    monkeypatch.setattr(server, "_resolve_short_link", lambda url: target)
+    short_row = JobRecord(company="Example Sports Inc.",
+                          job_id=server._manual_role_identity(short)["job_id"], title="A",
+                          jd_url=short, jd_text="old", ats="custom")
+    resolved = server._manual_role_identity(target)
+    resolved_row = JobRecord(company="Example Sports Inc.", job_id=resolved["job_id"],
+                             title="B", jd_url=target, jd_text="old", ats="greenhouse")
+    assert env.tracking.put_new(short_row) and env.tracking.put_new(resolved_row)
+    assert _apply(env, short).json() == {"ok": False, "error": "ambiguous_posting_identity"}
+    assert len(env.tracking.rows) == 2

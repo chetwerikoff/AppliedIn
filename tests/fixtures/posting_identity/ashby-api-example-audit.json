@@ -1,0 +1,27 @@
+{
+ "apiVersion": "1",
+ "jobs": [
+  {
+   "id": "66666666-7777-4888-8999-000000000000",
+   "title": "Senior Product Manager, Platform",
+   "department": "Product",
+   "team": "Product",
+   "employmentType": "FullTime",
+   "location": "Sampletown",
+   "secondaryLocations": [],
+   "publishedAt": "2026-11-25T11:16:54.891+00:00",
+   "isListed": true,
+   "isRemote": true,
+   "workplaceType": "Hybrid",
+   "address": {
+    "postalAddress": {
+     "addressCountry": "Testland"
+    }
+   },
+   "jobUrl": "https://jobs.ashbyhq.com/example-audit/66666666-7777-4888-8999-000000000000",
+   "applyUrl": "https://jobs.ashbyhq.com/example-audit/66666666-7777-4888-8999-000000000000/application",
+   "descriptionHtml": "<p>Example Co builds synthetic offline tooling for platform teams. In this role you design reliable integrations, write repeatable tests and review stable interfaces with your team.</p><p>You will own a service end to end, from design through operation, and work with product and support colleagues. All people, employers and postings in this fixture are fictional.</p><p>We offer a flexible schedule, a learning budget and a clear growth path. Applicants of every background are welcome.</p>",
+   "descriptionPlain": "Example Co builds synthetic offline tooling for platform teams. In this role you design reliable integrations, write repeatable tests and review stable interfaces with your team.\n\nYou will own a service end to end, from design through operation, and work with product and support colleagues. All people, employers and postings in this fixture are fictional.\n\nWe offer a flexible schedule, a learning budget and a clear growth path. Applicants of every background are welcome."
+  }
+ ]
+}

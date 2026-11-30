@@ -295,7 +295,8 @@ def _workable_candidate_matches(candidate: object, account: str, code: str) -> b
 def _site_name_of(url: str) -> str:
     """The page's own og:site_name, unless it only brands the ATS vendor."""
     read = _get(url, {})
-    if read is None:
+    # A redirect to another page is not this posting's employer evidence.
+    if read is None or not _same_posting_url(url, read[1]):
         return ""
     parser = _JobHTMLIdentity()
     try:
@@ -598,11 +599,14 @@ def _vendor_site_name(name: str, host_brand: str = "") -> bool:
 
 
 def _same_posting_identity(expected: str, effective: str) -> bool:
-    """The same posting, tolerating tracking decoration and a rewritten slug.
+    """The same posting, tolerating tracking decoration and a rewritten title slug.
 
-    Equal host, and either the same path with only tracking query keys apart,
-    or the same trailing posting id under another title slug (Phenom serves
-    `/job/-/-/733/<id>` and names the slug in its JSON-LD).
+    Same origin (scheme upgrade allowed) and the same query apart from tracking
+    keys, then either the same path or the same route shape: equal segment
+    count, equal first two and last two segments (route, organization id and
+    posting id), and only the title-slug segments between them different
+    (Phenom serves `/en/job/-/-/700/<id>` and names the slug in its JSON-LD).
+    Equal trailing ids under another tenant or board path never match.
     """
     if _same_posting_url(expected, effective):
         return True
@@ -614,6 +618,10 @@ def _same_posting_identity(expected: str, effective: str) -> bool:
                 or not a.hostname or a.hostname != b.hostname
                 or a.username or b.username or a.password or b.password):
             return False
+        upgraded = (a.scheme == "http" and b.scheme == "https"
+                    and a.port in (None, 80) and b.port in (None, 443))
+        if not ((a.scheme == b.scheme and a.port == b.port) or upgraded):
+            return False
 
         def keep(query: str) -> list[tuple[str, str]]:
             return sorted((k, v) for k, v in parse_qsl(query, keep_blank_values=True)
@@ -623,8 +631,11 @@ def _same_posting_identity(expected: str, effective: str) -> bool:
         path_b = [x for x in b.path.split("/") if x]
         if keep(a.query) != keep(b.query) or not path_a or not path_b:
             return False
-        return path_a == path_b or (path_a[-1] == path_b[-1] and len(path_a[-1]) >= 6
-                                    and any(ch.isdigit() for ch in path_a[-1]))
+        if path_a == path_b:
+            return True
+        return (len(path_a) == len(path_b) and len(path_a) >= 5
+                and path_a[:2] == path_b[:2] and path_a[-2:] == path_b[-2:]
+                and len(path_a[-1]) >= 6 and any(ch.isdigit() for ch in path_a[-1]))
     except ValueError:
         return False
 
@@ -708,8 +719,13 @@ def _posting_page_metadata(html: str, url: str) -> dict:
     og_names_role = bool(len(normalized_json) >= 8 and normalized_json in normalized_og)
     bound_page = (isinstance(source_page, str)
                   and _same_posting_url(url, source_page))
+    # An explicit mainEntityOfPage naming another posting is a contradicting
+    # witness: the OG-title fallback never overrides it.
+    contradicted = isinstance(source_page, str) and bool(source_page) and not bound_page \
+        and not _same_posting_identity(url, source_page)
     selected = matching if matching else (
-        [candidate] if (same_role and bound_page) or (candidate and og_names_role) else [])
+        [candidate] if (same_role and bound_page)
+        or (candidate and og_names_role and not contradicted) else [])
     posting = selected[0] if len(selected) == 1 else {}
     json_title = posting.get("title") if isinstance(posting.get("title"), str) else ""
     company = _employer_name(posting.get("hiringOrganization"))
@@ -988,7 +1004,7 @@ def employer_for(url: str, meta: dict) -> str:
     if hosted:
         try:
             read = _get(hosted, {})
-            if read is not None:
+            if read is not None and _same_posting_url(hosted, read[1]):
                 return _posting_page_metadata(read[0], hosted).get("company", "")
         except Exception as exc:  # noqa: BLE001 — an unread employer stays unverified
             log.debug("hosted employer read failed for %s: %s", hosted, exc)

@@ -1,0 +1,25 @@
+{
+ "meta": {},
+ "result": {
+  "jobOpening": {
+   "jobOpeningShareUrl": "https://example-co.bamboohr.com/careers/7",
+   "jobOpeningName": "Staff Platform Engineer",
+   "jobOpeningStatus": "Open",
+   "jobCategoryId": null,
+   "departmentId": "1",
+   "departmentLabel": "Engineering",
+   "employmentStatusLabel": "Full-Time",
+   "employmentType": null,
+   "location": {
+    "city": "Sampletown",
+    "state": null,
+    "postalCode": "-",
+    "addressCountry": "Testland"
+   },
+   "description": "<p>Example Co builds synthetic offline tooling for platform teams. In this role you design reliable integrations, write repeatable tests and review stable interfaces with your team.</p><p>You will own a service end to end, from design through operation, and work with product and support colleagues. All people, employers and postings in this fixture are fictional.</p><p>We offer a flexible schedule, a learning budget and a clear growth path. Applicants of every background are welcome.</p>",
+   "compensation": null,
+   "datePosted": "2026-11-01",
+   "locationType": "0"
+  }
+ }
+}

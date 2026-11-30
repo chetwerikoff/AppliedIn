@@ -1,0 +1,13 @@
+{
+ "absolute_url": "https://job-boards.greenhouse.io/examplesports/jobs/4400000002",
+ "id": 4400000002,
+ "title": "Applied Platform Engineer",
+ "company_name": "Example Sports Inc.",
+ "location": {
+  "name": "Sampletown, Testland"
+ },
+ "requisition_id": "1",
+ "updated_at": "2026-10-30T04:30:23-04:00",
+ "content": "&lt;p&gt;Example Co builds synthetic offline tooling for platform teams. In this role you design reliable integrations, write repeatable tests and review stable interfaces with your team.&lt;/p&gt;&lt;p&gt;You will own a service end to end, from design through operation, and work with product and support colleagues. All people, employers and postings in this fixture are fictional.&lt;/p&gt;&lt;p&gt;We offer a flexible schedule, a learning budget and a clear growth path. Applicants of every background are welcome.&lt;/p&gt;",
+ "language": "en"
+}

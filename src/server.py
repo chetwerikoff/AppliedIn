@@ -2336,6 +2336,7 @@ def create_app() -> FastAPI:
             url = "https://" + url
         if not url:
             return {"ok": False, "error": "a job URL is required"}
+        submitted_url = url
         url = _resolve_short_link(url)
         identity = _manual_role_identity(url)
         if not identity:
@@ -2359,6 +2360,17 @@ def create_app() -> FastAPI:
         row, ambiguous = _manual_existing_role(stores.tracking, identity, url)
         if ambiguous:
             return {"ok": False, "error": "ambiguous_posting_identity"}
+        if url != submitted_url:
+            # A row stored under the short link keeps its custom URL identity.
+            # Look it up too, so resolving the link never hides a protected row.
+            submitted_identity = _manual_role_identity(submitted_url)
+            if submitted_identity:
+                earlier, earlier_ambiguous = _manual_existing_role(
+                    stores.tracking, submitted_identity, submitted_url)
+                if earlier_ambiguous or (
+                        earlier and row and earlier["pk"] != row["pk"]):
+                    return {"ok": False, "error": "ambiguous_posting_identity"}
+                row = row or earlier
         if not row and identity["ats"] == "linkedin":
             # A standalone LinkedIn ID proves a role, not its employer.
             return {"ok": False, "error": "employer_identity_unverified"}

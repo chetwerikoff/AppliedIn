@@ -102,3 +102,43 @@ def test_flag_write_wakes_idle_loop(loop, monkeypatch):
     before = calls["next"]
     flags.set_flag("apply_mode", "auto")
     assert _wait_for(lambda: calls["next"] > before, timeout=10.0)
+
+
+def test_heartbeat_and_unrelated_flags_do_not_end_the_idle_wait(loop, monkeypatch):
+    """The daemon's heartbeat writes a flag every 10 s in this same process. Waking
+    on it turned the 60 s idle wait into a ~10 s one (#439 review)."""
+    _q, calls = loop
+    monkeypatch.setattr(flags, "_redis", lambda: fakeredis.FakeRedis(decode_responses=True))
+    assert _wait_for(lambda: calls["next"] >= 1)
+    time.sleep(0.1)
+    before = dict(calls)
+    flags.beat_workers(["apply", "worker"])
+    flags.beat_workers(["apply", "worker"], now=1.0)
+    for name in ("heartbeat", "last_discovery_at", "llm_error", "fetch_refused"):
+        flags.set_flag(name, "x")
+    time.sleep(0.5)
+    assert calls == before
+
+
+def test_manual_unpause_wakes_the_loop_to_dispatch_eligible_work(monkeypatch):
+    """Resuming must start already queued work now, not at the next idle tick."""
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(flags, "_redis", lambda: r)
+    q = ApplyQueue(r)
+    q.put("acme#1", "Acme")
+    flags.set_manual_pause(True)
+    APPLY_WAKE.clear()
+    flags.set_manual_pause(False)
+    assert APPLY_WAKE.is_set()
+    assert flags.get_flag("paused") == "no"
+    assert q.next() is not None            # the eligible item is there to dispatch
+
+
+def test_release_auto_pause_wakes_the_loop(monkeypatch):
+    r = fakeredis.FakeRedis(decode_responses=True)
+    monkeypatch.setattr(flags, "_redis", lambda: r)
+    r.hset("appliedin:flags", mapping={"paused": "yes", "paused_auto": flags.AUTO_PAUSE_MARKER,
+                                      "paused_reason": flags.DISCONNECT_PAUSE_REASON})
+    APPLY_WAKE.clear()
+    assert flags.release_auto_pause() is True
+    assert APPLY_WAKE.is_set()

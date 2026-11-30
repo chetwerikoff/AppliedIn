@@ -21,6 +21,7 @@ import tempfile
 import time
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
@@ -183,16 +184,22 @@ def _auto_record(item: object) -> dict:
     return item
 
 
+@lru_cache(maxsize=1)
+def _tld_extractor():
+    from tldextract import TLDExtract
+
+    return TLDExtract(suffix_list_urls=(), cache_dir=None,
+                      include_psl_private_domains=True)
+
+
 def registrable(homepage: str) -> str | None:
     """PSL from the wheel's bundled snapshot; never fetch or guess a suffix."""
     try:
-        from tldextract import TLDExtract
         p = urlsplit(homepage)
         if (p.scheme != "https" or not p.hostname or p.username or p.password
                 or p.port not in (None, 443) or not p.hostname.isascii()):
             return None
-        ext = TLDExtract(suffix_list_urls=(), cache_dir=None,
-                         include_psl_private_domains=True)(p.hostname)
+        ext = _tld_extractor()(p.hostname)
         if not ext.suffix or not ext.domain:
             return None
         return (ext.domain + "." + ext.suffix).casefold()

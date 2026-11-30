@@ -198,6 +198,32 @@ function makeWindow(spec){
     if(im.visibleOther)form.appendChild(new Element('input',{name:im.visibleOther},doc));
     if(im.callback)form.attrs['data-callback']=im.callback;
   }
+  // Generic DOM tree: {tag, attrs, id, hidden, src (iframe), children}.
+  const build=(nodes,parent)=>{
+    for(const n of nodes||[]){
+      let el;
+      if(n.tag==='iframe'){
+        el=addFrame({src:n.src||'',id:n.id,hidden:n.hidden,crossOrigin:true},parent);
+      }else{
+        el=parent.appendChild(new Element(n.tag,n.attrs||{},doc));
+        if(n.hidden)el.attrs.hidden=true;
+        if(n.id)el.attrs.id=n.id;
+      }
+      build(n.children,el);
+    }
+  };
+  build(spec.tree,doc.documentElement);
+  for(const name of spec.callbacks||[])w[name]=()=>{counts.callbacks++};
+  // grecaptcha keeps the render() callback in a client that references the
+  // anchor iframe element: ___grecaptcha_cfg.clients[i].X.Y = {el, callback}.
+  if(spec.clients){
+    const clients={};
+    spec.clients.forEach((c,i)=>{
+      const anchor=doc.querySelectorAll('iframe').find(f=>f.attrs.id===c.anchorId);
+      clients[i]={X:{Y:{el:anchor,callback:c.callback}}};
+    });
+    w.___grecaptcha_cfg={clients};
+  }
   w.fetch=(..._args)=>{counts.fetches++;return {ok:true}};
   return w;
 }
@@ -866,3 +892,214 @@ def test_actual_js_cross_form_stale_receiver_is_not_bound():
     with pytest.raises(cs.CaptchaError) as exc:
         cs.pick_challenge(page["detection"]["found"])
     assert (exc.value.code, exc.value.reason) == (4, "unsupported_widget")
+
+
+# ---------------------------------------------------------------- #437
+# DOM shapes taken from live pages: grecaptcha.render() puts the anchor iframe
+# and the response textarea side by side under one wrapper, and appends the
+# popup (bframe) iframe to <body>, outside the widget.
+
+_ANCHOR = "https://www.google.com/recaptcha/api2/anchor?ar=1&k=K&size={size}"
+_BFRAME = "https://www.google.com/recaptcha/api2/bframe?hl=en&k=K"
+_URL = "https://example.test/apply"
+
+
+def _rendered(*, size="normal", popup=None, callback=True, receiver=True, owner=False):
+    """popup: None (no bframe), "hidden" or "open". owner: marked .g-recaptcha div."""
+    inner = [{"tag": "div", "children": [{"tag": "iframe", "id": "anchor",
+                                          "src": _ANCHOR.format(size=size)}]}]
+    if receiver:
+        inner.append({"tag": "textarea", "attrs": {"name": "g-recaptcha-response",
+                                                   "id": "g-recaptcha-response"}})
+    holder = {"tag": "div", "id": "render", "children": [{"tag": "div", "children": inner}]}
+    if owner:
+        holder["attrs"] = {"class": "g-recaptcha", "data-sitekey": "K"}
+    tree = [{"tag": "form", "children": [holder]}]
+    if popup:
+        tree.append({"tag": "div", "children": [{"tag": "iframe", "id": "popup", "src": _BFRAME,
+                                                 "hidden": popup == "hidden"}]})
+    fixture = {"url": _URL, "tree": tree}
+    if callback:
+        fixture["callbacks"] = ["complete"]
+        fixture["clients"] = [{"anchorId": "anchor", "callback": "complete"}]
+    return fixture
+
+
+def _visible(page):
+    return [c for c in page["detection"]["found"] if c["visible"]]
+
+
+def test_437_checkbox_before_submit_is_one_challenge_and_solves():
+    # Synthetic DOM: anchor drawn by render(), no marked owner, popup closed.
+    page = _node(_rendered(popup="hidden"), inject=True)
+    assert len(page["detection"]["found"]) == 1
+    challenge = cs.pick_challenge(page["detection"]["found"])
+    assert (challenge["receiverCount"], challenge["callbacks"]) == (1, ["anchor:0:root.X.Y.callback"])
+    assert cs.build_task(challenge, _URL) == {
+        "type": "ReCaptchaV2TaskProxyLess", "websiteURL": _URL, "websiteKey": "K"}
+    assert page["injection"] == {"__cs": 1, "result": "injected", "fields": 1, "callbacks": 1, "called": 1}
+    assert page["counts"] == {"callbacks": 1, "submits": 0, "fetches": 0}
+    assert page["values"].count("SYNTHETIC_TOKEN") == 1
+
+
+def test_437_open_popup_with_anchor_is_one_challenge_after_submit():
+    # Ashby after Submit: invisible widget, image grid (bframe) open on top.
+    page = _node(_rendered(size="invisible", popup="open"), inject=True)
+    assert len(page["detection"]["found"]) == 1
+    challenge = cs.pick_challenge(page["detection"]["found"])
+    assert challenge["frame"] == "bframe" and challenge["receiverCount"] == 1
+    assert [f["frame"] for f in challenge["providerFrames"]] == ["anchor", "bframe"]
+    assert cs.build_task(challenge, _URL)["isInvisible"] is True
+    assert page["injection"]["result"] == "injected"
+    assert page["counts"] == {"callbacks": 1, "submits": 0, "fetches": 0}
+
+
+def test_437_invisible_widget_with_closed_popup_is_no_challenge():
+    page = _node(_rendered(size="invisible", popup="hidden"))
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert exc.value.code == cs.EXIT_NONE
+
+
+@pytest.mark.parametrize("popup", ["hidden", "open"])
+def test_437_marked_owner_with_body_level_popup_is_one_challenge(popup):
+    page = _node(_rendered(owner=True, popup=popup), inject=True)
+    assert len(page["detection"]["found"]) == 1
+    challenge = cs.pick_challenge(page["detection"]["found"])
+    assert challenge["frame"] == ("bframe" if popup == "open" else "anchor")
+    assert challenge["size"] == "normal"
+    task = cs.build_task(challenge, _URL)
+    assert "isInvisible" not in task  # a checkbox that opens a grid is not invisible
+    assert page["injection"]["result"] == "injected"
+
+
+def test_437_popup_never_merges_into_two_candidate_widgets():
+    f = _rendered(popup="open")
+    second = _rendered()["tree"][0]
+    second["children"][0]["id"] = "render2"
+    second["children"][0]["children"][0]["children"][0]["id"] = "anchor2"
+    f["tree"].insert(1, second)
+    page = _node(f)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert (exc.value.code, exc.value.reason) == (4, "unsupported_widget")
+
+
+def test_437_popup_of_another_sitekey_is_not_merged():
+    f = _rendered(popup="open")
+    f["tree"][1]["children"][0]["src"] = _BFRAME.replace("k=K", "k=OTHER")
+    page = _node(f)
+    assert len(_visible(page)) == 2
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert exc.value.check == "visible_count"
+
+
+def test_437_popup_alone_has_no_receiver_and_is_refused():
+    f = {"url": _URL, "tree": [{"tag": "div", "children": [{"tag": "iframe", "src": _BFRAME}]},
+                               {"tag": "textarea", "attrs": {"name": "g-recaptcha-response"}}]}
+    page = _node(f)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert (exc.value.reason, exc.value.check) == ("unsupported_widget", "receiver_count")
+
+
+def test_437_two_response_fields_under_one_wrapper_refused():
+    f = _rendered()
+    wrapper = f["tree"][0]["children"][0]["children"][0]
+    wrapper["children"].append({"tag": "textarea", "attrs": {"name": "g-recaptcha-response"}})
+    page = _node(f, inject=True)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert exc.value.check == "receiver_count"
+    assert page["injection"]["reason"] == "binding_changed"
+
+
+def test_437_render_callback_belongs_to_the_anchor_it_references():
+    f = _rendered(callback=False)
+    f["callbacks"] = ["other"]
+    f["tree"][0]["children"][0]["children"][0]["children"][0]["children"][0]["id"] = "anchor"
+    f["clients"] = [{"anchorId": "missing", "callback": "other"}]
+    page = _node(f, inject=True)
+    assert page["injection"]["reason"] == "callback_missing"
+    assert page["counts"]["callbacks"] == 0
+
+
+def test_437_hcaptcha_still_refused():
+    page = _node({"url": _URL, "tree": [{"tag": "div", "attrs": {"class": "h-captcha", "data-sitekey": "H"}}]})
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert exc.value.check == "hcaptcha"
+
+
+def _zoho(inputs=1, container="crc-captcha-container", outside=False):
+    field = lambda: {"tag": "input", "attrs": {"type": "text", "placeholder": "Type below image text"}}
+    img = {"tag": "img", "attrs": {"alt": "CAPTCHA", "src": _URI, "complete": True}}
+    cell = {"tag": "div", "attrs": {"class": "crc-captcha"},
+            "children": [{"tag": "div", "attrs": {"class": container}, "children": [img]}]
+            + [{"tag": "lyte-input", "children": [field()]} for _ in range(inputs)]}
+    form_kids = [{"tag": "rec-captcha-component", "children": [cell]}]
+    if outside:
+        form_kids.append(field())
+    return {"url": _URL, "tree": [{"tag": "form", "children": form_kids}]}
+
+
+def test_437_image_text_with_unnamed_answer_field_is_solved():
+    # Zoho Recruit: img alt=CAPTCHA, answer input has no name or id.
+    page = _node(_zoho(), inject=True, answer="AB12")
+    challenge = cs.pick_challenge(page["detection"]["found"])
+    assert challenge["kind"] == "image" and challenge["receiverCount"] == 1
+    assert cs.build_task(challenge, _URL)["type"] == "ImageToTextTask"
+    assert "AB12" in page["values"]
+    # No callback exists on this form: the answer is filled, then the agent takes over.
+    assert page["injection"]["reason"] == "callback_missing"
+
+
+@pytest.mark.parametrize("fixture", [_zoho(inputs=2), _zoho(inputs=0, outside=True)])
+def test_437_image_text_answer_field_must_be_unambiguous_and_captcha_scoped(fixture):
+    # Two candidates, or a lone text field outside every CAPTCHA-named ancestor.
+    page = _node(fixture)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert (exc.value.reason, exc.value.check) == ("image_unreadable", "image_status")
+
+
+def test_437_image_text_answer_field_search_stops_at_the_form():
+    # The image sits in an unnamed wrapper: the search never leaves it for the form.
+    f = _zoho()
+    cell = f["tree"][0]["children"][0]["children"][0]
+    cell["attrs"]["class"] = "plain"
+    f["tree"][0]["children"][0]["tag"] = "div"
+    page = _node(f)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    assert exc.value.reason == "image_unreadable"
+
+
+def test_437_refusal_names_the_check_without_secrets():
+    two = _rendered(popup="open")
+    two["tree"][1]["children"][0]["src"] = _BFRAME.replace("k=K", "k=SECRETKEY")
+    page = _node(two)
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.pick_challenge(page["detection"]["found"])
+    err = exc.value
+    assert (err.check, err.detail["visible_count"]) == ("visible_count", 2)
+    summary = json.dumps(err.detail)
+    assert "SECRETKEY" not in summary and "example.test" not in summary and "google" not in summary
+    kinds = [(i["kind"], i["frame"], i["receiverCount"], i["sitekey"]) for i in err.detail["found"]]
+    assert ("recaptcha", "bframe", 0, True) in kinds
+
+
+def test_437_run_logs_refusal_check_and_never_the_key(tmp_path, monkeypatch):
+    two = _rendered(popup="open")
+    two["tree"][1]["children"][0]["src"] = _BFRAME.replace("k=K", "k=SECRETKEY")
+    detected = _node(two)["detection"]
+    monkeypatch.setenv("CAPSOLVER_API_KEY", "API-KEY-VALUE")
+    monkeypatch.setattr(cs, "evaluate", lambda *a: detected)
+    monkeypatch.setattr(cs, "solve", lambda *a: pytest.fail("no payment on a refused widget"))
+    code, log = cs.run("S", None, False, tmp_path)
+    assert (code, log["reason"], log["check"], log["visible_count"]) == (4, "unsupported_widget", "visible_count", 2)
+    text = json.dumps(log)
+    assert "SECRETKEY" not in text and "API-KEY-VALUE" not in text
+    cs.write_log(tmp_path, log)
+    assert json.loads((tmp_path / "captcha-log.jsonl").read_text())["check"] == "visible_count"

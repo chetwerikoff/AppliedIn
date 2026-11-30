@@ -710,13 +710,18 @@ def _manual_role_identity(url: str) -> dict | None:
             posting = parts[1]
 
     if ats != "custom":
-        if (not token.fullmatch(tenant)
+        # An Ashby org slug may be a registered domain (jobs.ashbyhq.com/example.com/...):
+        # the API serves exactly that slug, so refusing the dot made the row unresolvable.
+        tenant_token = (re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+                        if ats == "ashby" else token)
+        if (not tenant_token.fullmatch(tenant) or tenant.endswith((".", "-"))
+                or ".." in tenant
                 or any(not token.fullmatch(p) for p in posting.split("/"))
                 or (context and not token.fullmatch(context))):
             return None
         # The tenant (not the vendor hostname or body-supplied company) owns
         # the readable employer. Freeze this component in the storage pk.
-        label = tenant
+        label = tenant.split(".")[0] if "." in tenant else tenant
         # A Workday posting can contain path segments. The separator is
         # outside the accepted token alphabet, so replacing '/' is bijective.
         identity_id = f"{ats}:{tenant.lower()}:{context.lower()}:{posting.replace('/', '.')}"
@@ -742,16 +747,27 @@ def _manual_role_identity(url: str) -> dict | None:
                "workday", "workable", "personio", "smartrecruiters",
                "breezy", "homerun", "phenom", "eightfold", "jobvite",
                "myworkdayjobs", "teamtailor", "recruitee"}
-    provider_host = (host.endswith((".breezy.hr", ".homerun.co", ".recruitee.com",
-                                  ".myworkdayjobs.com", ".eightfold.ai",
-                                  ".jobs.personio.com", ".jobs.personio.de"))
-                     or host in {"breezy.hr", "homerun.co", "recruitee.com",
-                                 "apply.workable.com",
-                                 "jobs.smartrecruiters.com", "jobs.ashbyhq.com",
-                                 "boards.greenhouse.io", "jobs.lever.co"})
+    # Shared applicant-tracking domains: the host (or its tenant subdomain) names
+    # the vendor or the tenant slug, never a verified employer.
+    shared_ats_domains = (
+        "bamboohr.com", "breezy.hr", "homerun.co", "grnh.se", "greenhouse.io",
+        "recruitee.com", "teamtailor.com", "applytojob.com", "jobvite.com",
+        "workable.com", "ashbyhq.com", "lever.co", "smartrecruiters.com",
+        "myworkdayjobs.com", "eightfold.ai", "personio.com", "personio.de",
+        "pinpointhq.com", "comeet.co", "icims.com", "taleo.net", "jazz.co",
+        "hire.jazzhr.com", "ripplingjobs.com", "rippling.com", "join.com",
+        "freshteam.com", "hirehive.com", "dayforcehiring.com", "paylocity.com",
+        "ultipro.com", "oraclecloud.com", "successfactors.com", "phenompeople.com",
+    )
+    provider_host = any(host == d or host.endswith("." + d) for d in shared_ats_domains)
+    # A glued careers/jobs label (pmicareers, acmejobs) names a careers site,
+    # not the employer; the page supplies the employer.
     generic_label = (label.lower() in generic
                      or re.search(r"(?:^|[-_])(?:careers|jobs|recruiting)$",
-                                  label, re.I) is not None)
+                                  label, re.I) is not None
+                     or (ats == "custom" and re.search(
+                         r"(?:careers|jobs|recruiting|hiring)$", label, re.I) is not None
+                         and label.lower() not in {"careers", "jobs"}))
     if ats != "custom" and generic_label:
         return None
     # Known ATS paths expose an independent employer-bearing tenant; unknown
@@ -760,6 +776,30 @@ def _manual_role_identity(url: str) -> dict | None:
                " ".join(p for p in re.split(r"[-_]+", label) if p).title())
     return {"ats": ats, "company": company, "job_id": identity_id,
             "linkedin_id": linkedin_id}
+
+def _resolve_short_link(url: str) -> str:
+    """Follow a Greenhouse short link (grnh.se) to the employer page it names.
+
+    The short host carries no employer and no tenant. The destination (a
+    Greenhouse board URL or an employer careers page with `gh_jid`) does.
+    Any failure leaves the original URL, which then resolves no employer.
+    """
+    import httpx
+    from urllib.parse import urlsplit
+
+    try:
+        if (urlsplit(url).hostname or "").lower() != "grnh.se":
+            return url
+        with httpx.Client(timeout=10, follow_redirects=True,
+                          headers={"User-Agent": "Mozilla/5.0"}) as client:
+            final = str(client.get(url).url)
+        final_host = (urlsplit(final).hostname or "").lower()
+        if urlsplit(final).scheme == "https" and final_host not in {"", "grnh.se"}:
+            return final
+    except (httpx.HTTPError, ValueError):
+        pass
+    return url
+
 
 def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tuple[dict | None, bool]:
     """Prefer canonical pks; recover historic rows using stored URL/hash proof.
@@ -2296,6 +2336,8 @@ def create_app() -> FastAPI:
             url = "https://" + url
         if not url:
             return {"ok": False, "error": "a job URL is required"}
+        submitted_url = url
+        url = _resolve_short_link(url)
         identity = _manual_role_identity(url)
         if not identity:
             return {"ok": False, "error": "posting_identity_unresolved"}
@@ -2318,6 +2360,17 @@ def create_app() -> FastAPI:
         row, ambiguous = _manual_existing_role(stores.tracking, identity, url)
         if ambiguous:
             return {"ok": False, "error": "ambiguous_posting_identity"}
+        if url != submitted_url:
+            # A row stored under the short link keeps its custom URL identity.
+            # Look it up too, so resolving the link never hides a protected row.
+            submitted_identity = _manual_role_identity(submitted_url)
+            if submitted_identity:
+                earlier, earlier_ambiguous = _manual_existing_role(
+                    stores.tracking, submitted_identity, submitted_url)
+                if earlier_ambiguous or (
+                        earlier and row and earlier["pk"] != row["pk"]):
+                    return {"ok": False, "error": "ambiguous_posting_identity"}
+                row = row or earlier
         if not row and identity["ats"] == "linkedin":
             # A standalone LinkedIn ID proves a role, not its employer.
             return {"ok": False, "error": "employer_identity_unverified"}
@@ -2373,7 +2426,11 @@ def create_app() -> FastAPI:
             # New text cannot silently re-key or overwrite a protected identity.
             return {"ok": False, "error": "employer_identity_conflict"}
         if not row and not funded_tag:
-            company = page_company or identity["company"]
+            # Employer order for a new row: the posting page's own organization,
+            # then the ATS API's employer name, then the URL tenant label. A shared
+            # ATS host has no label (identity company is ""), so it never names one.
+            company = (page_company or jd.employer_for(read_url, meta)
+                       or identity["company"])
             if not company:
                 return {"ok": False, "error": "employer_identity_unverified"}
         if funded_tag:

@@ -113,6 +113,13 @@ def _api_url(url: str):
                     (f"https://{tenant}.{region}.myworkdayjobs.com/"
                      f"wday/cxs/{tenant}/{site}/job/" + "/".join(parts[2:])),
                     {"tenant": tenant, "site": site, "external": external, "locale": locale})
+        if host.endswith(".bamboohr.com") and host.count(".") == 2:
+            tenant = host.removesuffix(".bamboohr.com")
+            if (not _ATS_TOKEN.fullmatch(tenant) or len(parts) != 2
+                    or parts[0] != "careers" or not parts[1].isdigit()):
+                return None
+            return ("bamboohr", url, "", f"https://{host}/careers/{parts[1]}/detail",
+                    {"tenant": tenant, "id": parts[1]})
         if host == "apply.workable.com":
             if (len(parts) != 3 or parts[1] != "j"
                     or not all(_ATS_TOKEN.fullmatch(x) for x in parts)):
@@ -285,6 +292,22 @@ def _workable_candidate_matches(candidate: object, account: str, code: str) -> b
         return False
 
 
+def _site_name_of(url: str) -> str:
+    """The page's own og:site_name, unless it only brands the ATS vendor."""
+    read = _get(url, {})
+    # A redirect to another page is not this posting's employer evidence.
+    if read is None or not _same_posting_url(url, read[1]):
+        return ""
+    parser = _JobHTMLIdentity()
+    try:
+        parser.feed(read[0])
+        parser.close()
+    except (ValueError, AssertionError):
+        return ""
+    name = _employer_name(parser.meta.get("og:site_name"))
+    return "" if _vendor_site_name(name, _OFFLINE_TLD(urlsplit(url).hostname or "").domain.casefold()) else name
+
+
 def _from_new_ats(url: str) -> dict | None:
     parsed = _api_url(url)
     if parsed is None:
@@ -314,6 +337,22 @@ def _from_new_ats(url: str) -> dict | None:
             fragments = [body] if isinstance(body, str) else []
             return _api_meta(original, str(info.get("title") or ""), fragments,
                              company=info.get("hiringOrganization") or info.get("companyName"))
+        if vendor == "bamboohr":
+            opening = ((payload.get("result") or {}).get("jobOpening")
+                       if isinstance(payload, dict) else None)
+            if not isinstance(opening, dict):
+                return None
+            share = urlsplit(str(opening.get("jobOpeningShareUrl") or ""))
+            if (opening.get("jobOpeningStatus") != "Open" or share.scheme != "https"
+                    or share.hostname != urlsplit(original).hostname
+                    or share.path.rstrip("/") != f"/careers/{identity['id']}"):
+                return None
+            body = opening.get("description")
+            # The detail JSON names the role, never the employer: that comes from
+            # the careers page's own og:site_name, read once for a verified body.
+            return _api_meta(original, str(opening.get("jobOpeningName") or ""),
+                             [body] if isinstance(body, str) else [],
+                             company=_site_name_of(original))
         if vendor == "workable":
             jobs = payload.get("jobs") if isinstance(payload, dict) else None
             matches = [j for j in jobs or [] if isinstance(j, dict)
@@ -525,6 +564,82 @@ _ROLE_HINT = re.compile(
 )
 
 
+# Provider brands without punctuation: an og:site_name equal to one of these
+# names the applicant-tracking vendor, never the hiring employer.
+_VENDOR_LABELS = frozenset({
+    "bamboohr", "breezyhr", "breezy", "homerun", "greenhouse", "greenhouseio",
+    "ashby", "ashbyhq", "lever", "workable", "recruitee", "teamtailor",
+    "smartrecruiters", "personio", "jobvite", "icims", "taleo", "workday",
+    "myworkdayjobs", "phenom", "phenompeople", "eightfold", "pinpoint",
+    "applytojob", "jazzhr", "comeet", "rippling", "dayforce", "paylocity",
+    "ultipro", "successfactors", "oraclecloud",
+})
+
+# Query keys that decorate a posting URL without selecting another posting.
+_TRACKING_QUERY = re.compile(
+    r"(?:utm_.*|source|src|ref|referrer|gh_src|lever-source.*|fbclid|gclid|"
+    r"trackingid|li_.*|linkedin_.*|mc_.*|campaign|medium)\Z", re.I)
+
+
+def _vendor_site_name(name: str, host_brand: str = "") -> bool:
+    """An og:site_name that brands the ATS vendor or the host, not an employer.
+
+    Exact vendor labels and the host's own brand always count. A vendor word plus
+    product filler ("Homerun Hiring Platform") counts too; a vendor word alone
+    inside a longer name ("Pinpoint Games") does not.
+    """
+    words = re.findall(r"[a-z0-9]+", name.casefold())
+    compact = "".join(words)
+    if compact in _VENDOR_LABELS or (host_brand and compact == host_brand):
+        return True
+    filler = {"hiring", "platform", "jobs", "careers", "career", "recruiting",
+              "recruitment", "ats", "software", "hr", "talent", "apply", "hire"}
+    vendor_words = _VENDOR_LABELS | ({host_brand} if host_brand else set())
+    return any(w in vendor_words for w in words) and any(w in filler for w in words)
+
+
+def _same_posting_identity(expected: str, effective: str) -> bool:
+    """The same posting, tolerating tracking decoration and a rewritten title slug.
+
+    Same origin (scheme upgrade allowed) and the same query apart from tracking
+    keys, then either the same path or the same route shape: equal segment
+    count, equal first two and last two segments (route, organization id and
+    posting id), and only the title-slug segments between them different
+    (Phenom serves `/en/job/-/-/700/<id>` and names the slug in its JSON-LD).
+    Equal trailing ids under another tenant or board path never match.
+    """
+    if _same_posting_url(expected, effective):
+        return True
+    try:
+        from urllib.parse import parse_qsl
+
+        a, b = urlsplit(expected), urlsplit(effective)
+        if (a.scheme not in {"http", "https"} or b.scheme not in {"http", "https"}
+                or not a.hostname or a.hostname != b.hostname
+                or a.username or b.username or a.password or b.password):
+            return False
+        upgraded = (a.scheme == "http" and b.scheme == "https"
+                    and a.port in (None, 80) and b.port in (None, 443))
+        if not ((a.scheme == b.scheme and a.port == b.port) or upgraded):
+            return False
+
+        def keep(query: str) -> list[tuple[str, str]]:
+            return sorted((k, v) for k, v in parse_qsl(query, keep_blank_values=True)
+                          if not _TRACKING_QUERY.fullmatch(k))
+
+        path_a = [x for x in a.path.split("/") if x]
+        path_b = [x for x in b.path.split("/") if x]
+        if keep(a.query) != keep(b.query) or not path_a or not path_b:
+            return False
+        if path_a == path_b:
+            return True
+        return (len(path_a) == len(path_b) and len(path_a) >= 5
+                and path_a[:2] == path_b[:2] and path_a[-2:] == path_b[-2:]
+                and len(path_a[-1]) >= 6 and any(ch.isdigit() for ch in path_a[-1]))
+    except ValueError:
+        return False
+
+
 def _employer_name(value: object) -> str:
     """Sanitize a human-readable company, excluding common provider labels."""
     if isinstance(value, dict):
@@ -586,10 +701,11 @@ def _posting_page_metadata(html: str, url: str) -> dict:
                or (candidates[0][1] if candidates else ""))
 
     matching = [item for item in entries if isinstance(item.get("url"), str)
-                and _same_posting_url(url, item["url"])]
+                and _same_posting_identity(url, item["url"])]
     # Equal titles never bind a URL-less recommendation to this source.
     # A sole URL-less JobPosting additionally needs its own explicit URL-valued
-    # mainEntityOfPage witness AND the page's visible role heading.
+    # mainEntityOfPage witness AND the page's visible role heading, or the
+    # page's own OG title naming that same role.
     candidate = entries[0] if len(entries) == 1 and not entries[0].get("url") else {}
     source_page = candidate.get("mainEntityOfPage")
     if isinstance(source_page, dict):
@@ -597,26 +713,38 @@ def _posting_page_metadata(html: str, url: str) -> dict:
     json_candidate = candidate.get("title") if isinstance(candidate.get("title"), str) else ""
     normalized_heading = re.sub(r"[\W_]+", " ", heading.casefold()).strip()
     normalized_json = re.sub(r"[\W_]+", " ", json_candidate.casefold()).strip()
+    og_title = " ".join(unescape(parser.meta.get("og:title", "")).split())
+    normalized_og = re.sub(r"[\W_]+", " ", og_title.casefold()).strip()
     same_role = bool(normalized_heading and normalized_json == normalized_heading)
+    og_names_role = bool(len(normalized_json) >= 8 and normalized_json in normalized_og)
     bound_page = (isinstance(source_page, str)
                   and _same_posting_url(url, source_page))
-    selected = matching if matching else ([candidate] if same_role and bound_page else [])
+    # An explicit mainEntityOfPage naming another posting is a contradicting
+    # witness: the OG-title fallback never overrides it.
+    contradicted = isinstance(source_page, str) and bool(source_page) and not bound_page \
+        and not _same_posting_identity(url, source_page)
+    selected = matching if matching else (
+        [candidate] if (same_role and bound_page)
+        or (candidate and og_names_role and not contradicted) else [])
     posting = selected[0] if len(selected) == 1 else {}
     json_title = posting.get("title") if isinstance(posting.get("title"), str) else ""
     company = _employer_name(posting.get("hiringOrganization"))
 
-    og_title = " ".join(unescape(parser.meta.get("og:title", "")).split())
     og_kind = parser.meta.get("og:type", "").lower()
     # OG site branding and hero slogans alone don't prove a posting.
     title_match = bool(heading and heading.casefold() in og_title.casefold())
     og_specific = bool(og_title and not _GENERIC_HEADING.match(og_title)
-                       and (title_match or og_kind in {"job", "jobposting"}))
-    # A shared ATS host's site_name brands the provider, not the hiring employer.
-    # Reuse the existing generic-provider vocabulary, not a site-specific blocklist.
+                       and (title_match or og_kind in {"job", "jobposting"}
+                            or og_kind.endswith(":job") or bool(json_title)))
+    # A shared ATS host's site_name may brand the provider instead of the
+    # employer: reject a provider or host label, never the whole host (Homerun
+    # and Breezy pages carry the employer's own site_name).
     host = urlsplit(url).hostname or ""
     host_brand = _OFFLINE_TLD(host).domain.casefold()
-    if not company and og_specific and host_brand not in _GENERIC_EMPLOYERS:
-        company = _employer_name(parser.meta.get("og:site_name"))
+    site_name = _employer_name(parser.meta.get("og:site_name"))
+    if (not company and og_specific and site_name
+            and not _vendor_site_name(site_name, host_brand)):
+        company = site_name
     # A vendor/site suffix in OG title should not be stored as the role name.
     role_og = og_title if og_specific and og_title.casefold() != heading.casefold() else ""
     if role_og and heading and role_og.casefold().startswith(heading.casefold()):
@@ -784,6 +912,10 @@ def _from_ats(url: str) -> dict | None:
                                   html_variants=[html] if html else [],
                                   source_required=True)
                 result.update(source_kind="ats_html", source_url=url)
+                # The board's own employer name; kept apart from "company" so a
+                # tracked row's stored name is never re-judged against it.
+                if employer := _employer_name(j.get("company_name")):
+                    result["api_company"] = employer
                 return result
             elif lever:
                 api_host = "api.eu.lever.co" if host == "jobs.eu.lever.co" else "api.lever.co"
@@ -814,6 +946,69 @@ def _from_ats(url: str) -> dict | None:
     except Exception as exc:  # noqa: BLE001 — fail closed to other readers
         log.debug("board API miss for %s: %s", url, exc)
     return None
+
+
+def _from_embedded_ats(url: str, html: str) -> dict | None:
+    """A careers page that embeds a Greenhouse or Ashby board names the job by
+    query id (`gh_jid`, `ashby_jid`) and the board in its own embed script. The
+    board's public API then supplies the real title, text and employer.
+
+    The id binds to the board token parsed from this same fetched HTML; a page
+    that names no board, or a board without that job, yields nothing.
+    """
+    from urllib.parse import parse_qsl
+
+    try:
+        p = urlsplit(url)
+        host = (p.hostname or "").lower()
+        query = dict(parse_qsl(p.query))
+    except ValueError:
+        return None
+    if p.scheme != "https" or host.endswith((".greenhouse.io", ".ashbyhq.com")):
+        return None
+    gh_jid = query.get("gh_jid", "")
+    if re.fullmatch(r"\d{4,15}", gh_jid):
+        tokens = list(dict.fromkeys(re.findall(
+            r"greenhouse\.io/embed/job_(?:board(?:/js)?|app)\?(?:[^\"'<>\s]*?[?&;])?for=([A-Za-z0-9_-]{1,100})",
+            html)))
+        for token in tokens[:3]:
+            hit = _from_ats(f"https://boards.greenhouse.io/{token}/jobs/{gh_jid}")
+            if hit and hit["posting_guard"].get("source_verified") is True:
+                hit.update(source_url=url)
+                return hit
+    ashby_jid = query.get("ashby_jid", "")
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", ashby_jid):
+        slugs = list(dict.fromkeys(re.findall(
+            r"jobs\.ashbyhq\.com/([A-Za-z0-9][A-Za-z0-9._-]{0,99})/embed", html)))
+        for slug in slugs[:4]:
+            hosted = f"https://jobs.ashbyhq.com/{slug}/{ashby_jid}"
+            hit = _from_ats(hosted)
+            if hit and hit.get("_ashby_body_length", len(hit["text"])) > 200:
+                hit.update(source_url=url, ashby_hosted_url=hosted)
+                return hit
+    return None
+
+
+def employer_for(url: str, meta: dict) -> str:
+    """The employer a verified read names beyond its page: Greenhouse's
+    `company_name`, or the hosted Ashby page's JobPosting organization.
+
+    Only a new row uses this. A tracked row keeps its stored company, so these
+    names never trigger `employer_identity_conflict` against historic rows.
+    """
+    name = _employer_name(meta.get("api_company"))
+    if name:
+        return name
+    hosted = meta.get("ashby_hosted_url") or (
+        url if urlsplit(url).hostname == "jobs.ashbyhq.com" else "")
+    if hosted:
+        try:
+            read = _get(hosted, {})
+            if read is not None and _same_posting_url(hosted, read[1]):
+                return _posting_page_metadata(read[0], hosted).get("company", "")
+        except Exception as exc:  # noqa: BLE001 — an unread employer stays unverified
+            log.debug("hosted employer read failed for %s: %s", hosted, exc)
+    return ""
 
 
 def _ashby_selected_text(text: str, ats: dict | None, url: str) -> str:
@@ -872,6 +1067,10 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     html, effective_url = (html_read if isinstance(html_read, tuple)
                            else (html_read, url))
     same_source = _same_posting_url(url, effective_url)
+    if same_source and not ats:
+        embedded = _from_embedded_ats(url, html)
+        if embedded is not None:
+            return _public_ats(embedded)
     posting = _posting_page_metadata(html, url) if same_source else {}
     hit = _guarded(posting.get("title", ""), html, html_variants=[html], source_required=True,
                    source_complete=same_source)

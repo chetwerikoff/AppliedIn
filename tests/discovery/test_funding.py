@@ -428,6 +428,28 @@ def test_psl_bundled_offline_and_unknown_suffix_fails_closed():
     assert funding.registrable("http://example-co.com") is None
 
 
+def test_registrable_constructs_tld_extractor_once(monkeypatch):
+    import tldextract
+
+    funding._tld_extractor.cache_clear()
+    constructions = []
+    original = tldextract.TLDExtract
+
+    def counted(*args, **kwargs):
+        constructions.append((args, kwargs))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(tldextract, "TLDExtract", counted)
+    assert funding.registrable("https://first.example.com") == "example.com"
+    assert funding.registrable("https://second.example.org") == "example.org"
+    assert len(constructions) == 1
+    assert constructions[0][1] == {
+        "suffix_list_urls": (), "cache_dir": None,
+        "include_psl_private_domains": True,
+    }
+    funding._tld_extractor.cache_clear()
+
+
 @pytest.mark.parametrize("url", [
     "http://example.com", "https://test@other.com/jobs",
     "https://localhost/jobs", "https://example.com:8443/jobs",

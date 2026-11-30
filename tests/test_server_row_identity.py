@@ -114,6 +114,7 @@ class FakeReader:
         self.calls = []
         self.title = "Synthetic Platform Engineer"
         self.company = ""
+        self.api_company = ""
         self.fail = False
         self.unverified = False
 
@@ -125,9 +126,12 @@ class FakeReader:
         inspected = pg.analyze(JD_TEXT, html_variants=[html],
                                source_required=True,
                                source_complete=not self.unverified)
-        return {**inspected, "title": self.title, "company": self.company,
-                "source_kind": "ats_html", "source_url": url,
-                "source_identity": {}}
+        result = {**inspected, "title": self.title, "company": self.company,
+                  "source_kind": "ats_html", "source_url": url,
+                  "source_identity": {}}
+        if self.api_company:
+            result["api_company"] = self.api_company
+        return result
 
 
 @pytest.fixture
@@ -139,6 +143,8 @@ def env(monkeypatch):
     stores = SimpleNamespace(tracking=tracking)
     monkeypatch.setattr(server, "make_stores", lambda settings: stores)
     monkeypatch.setattr(jd, "fetch_jd_meta", reader)
+    # employer_for may read the hosted Ashby page; these tests stay offline.
+    monkeypatch.setattr(jd, "_get", lambda url, headers: None)
     monkeypatch.setattr(server.submit_hold, "blocked",
                         lambda pk, row, **kwargs: bool(row.get("submit_hold")))
     monkeypatch.setattr(server, "_review_row_conflict",
@@ -1038,3 +1044,164 @@ def test_fast_requests_do_not_release_heap(env, monkeypatch):
 
 def test_release_freed_heap_is_safe_on_this_platform():
     server._release_freed_heap()
+
+
+# --- Issue #438: the employer comes from the posting, never the vendor host ---
+
+SHARED_HOST_ROWS = [
+    ("https://umo.bamboohr.com/careers/114", "UMO"),
+    ("https://caribou.breezy.hr/p/cc01a3937d39-senior-product-manager-ai", "Caribou"),
+    ("https://mozaik.homerun.co/delivery-manager-ai/en_GB", "Mozaik"),
+    ("https://join.pmicareers.com/gb/en/job/PMIPMIGB35450EXTERNALENGB/Senior-Manager",
+     "Philip Morris International"),
+]
+
+
+@pytest.mark.parametrize(("url", "employer"), SHARED_HOST_ROWS)
+def test_shared_ats_host_without_posting_employer_refuses(env, url, employer):
+    env.reader.company = ""
+    result = _apply(env, url).json()
+    assert result == {"ok": False, "error": "employer_identity_unverified"}
+    assert not env.tracking.rows
+
+
+@pytest.mark.parametrize(("url", "employer"), SHARED_HOST_ROWS)
+def test_shared_ats_host_row_takes_posting_employer(env, url, employer):
+    env.reader.company = employer
+    result = _apply(env, url).json()
+    assert result["ok"] is True and result["company"] == employer
+    row = env.tracking.rows[result["pk"]]
+    assert row["company"] == employer
+    assert row["pk"] == make_pk(employer, row["job_id"])
+    assert row["ats"] == "custom"
+
+
+def test_multi_part_cctld_host_never_yields_com(env):
+    env.reader.company = "Michael Page Vietnam"
+    url = "https://www.michaelpage.com.vn/job-detail/head-customer-delivery-ai-platform/ref/jn-112026-7147061"
+    result = _apply(env, url).json()
+    assert result["ok"] is True and result["company"] == "Michael Page Vietnam"
+    env.reader.company = ""
+    other = _apply(env, url.replace("jn-112026-7147061", "jn-112026-0000001")).json()
+    assert other["company"] not in {"Com", "Vn", "Co"}
+
+
+def test_short_link_resolves_to_greenhouse_tenant_and_api_employer(env, monkeypatch):
+    target = "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009"
+    monkeypatch.setattr(server, "_resolve_short_link", lambda url: target)
+    env.reader.api_company = "Fanatics Inc."
+    result = _apply(env, "https://grnh.se/abc123").json()
+    assert result["ok"] is True
+    row = env.tracking.rows[result["pk"]]
+    assert row["ats"] == "greenhouse"
+    assert row["company"] == "Fanatics Inc." and row["company"] != "Fanaticsinc"
+    assert row["jd_url"] == target
+    assert env.reader.calls == [target]
+
+
+def test_short_link_that_does_not_resolve_names_no_employer(env, monkeypatch):
+    # Unresolved grnh.se keeps its URL, which is a shared host with no employer.
+    monkeypatch.setattr(server, "_resolve_short_link", lambda url: url)
+    env.reader.company = ""
+    result = _apply(env, "https://grnh.se/abc123").json()
+    assert result == {"ok": False, "error": "employer_identity_unverified"}
+
+
+def test_greenhouse_gh_jid_embed_employer_from_api(env):
+    env.reader.api_company = "DT One"
+    url = "https://www.dtone.com/careers/apply?gh_jid=8034456003"
+    result = _apply(env, url).json()
+    assert result["ok"] is True and result["company"] == "DT One"
+    assert env.tracking.rows[result["pk"]]["company"] == "DT One"
+
+
+def test_ashby_org_slug_with_dot_resolves_and_employer_is_not_the_domain(env):
+    env.reader.company = "Taxfix"
+    url = "https://jobs.ashbyhq.com/taxfix.com/0ddec5b3-a847-4bd1-aedf-b7a2a466f7e8"
+    result = _apply(env, url).json()
+    assert result["ok"] is True and result["company"] == "Taxfix"
+    row = env.tracking.rows[result["pk"]]
+    assert row["ats"] == "ashby" and "taxfix.com" in row["job_id"]
+    # No employer from the page or API: the label is the slug's first part.
+    env.reader.company = ""
+    other = _apply(env, url.replace("0ddec5b3", "1ddec5b3")).json()
+    assert other["company"] == "Taxfix"
+
+
+def test_dotted_slug_is_ashby_only(env):
+    result = _apply(env, "https://boards.greenhouse.io/example.co/jobs/4242").json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+
+
+def test_existing_row_is_not_rekeyed_and_conflict_stays(env):
+    url = "https://caribou.breezy.hr/p/cc01a3937d39-senior-product-manager-ai"
+    identity = server._manual_role_identity(url)
+    # A row written before the fix carries the vendor label as its company.
+    old = JobRecord(company="Breezy", job_id=identity["job_id"], title="Old",
+                    jd_url=url, jd_text="old", ats="custom")
+    assert env.tracking.put_new(old)
+    env.reader.company = "Caribou"
+    again = _apply(env, url).json()
+    assert again == {"ok": False, "error": "employer_identity_conflict"}
+    assert list(env.tracking.rows) == [old.pk]
+    assert env.tracking.rows[old.pk]["company"] == "Breezy"
+
+
+def test_api_employer_never_overrides_a_stored_company(env):
+    url = "https://boards.greenhouse.io/fanaticsinc/jobs/4457595009"
+    env.reader.company = ""
+    first = _apply(env, url).json()
+    assert first["ok"] is True
+    stored = env.tracking.rows[first["pk"]]["company"]
+    env.reader.api_company = "Fanatics Inc."
+    again = _apply(env, url).json()
+    assert again["ok"] is True and again["status"] == "existing"
+    assert env.tracking.rows[first["pk"]]["company"] == stored
+
+
+def test_resolve_short_link_follows_only_grnh_se_to_https_employer_page(monkeypatch):
+    import httpx
+
+    seen = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url):
+            seen.append(url)
+            return SimpleNamespace(url=httpx.URL(
+                "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009"))
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    assert server._resolve_short_link("https://grnh.se/abc123") == (
+        "https://job-boards.greenhouse.io/fanaticsinc/jobs/4457595009?gh_jid=4457595009")
+    other = "https://careers.example-co.com/jobs/role-17"
+    assert server._resolve_short_link(other) == other
+    assert seen == ["https://grnh.se/abc123"]
+
+
+def test_resolve_short_link_failure_keeps_the_original_url(monkeypatch):
+    import httpx
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, url):
+            raise httpx.ConnectError("synthetic")
+
+    monkeypatch.setattr(httpx, "Client", Client)
+    assert server._resolve_short_link("https://grnh.se/abc123") == "https://grnh.se/abc123"

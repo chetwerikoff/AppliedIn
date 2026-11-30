@@ -1,0 +1,56 @@
+{
+ "absolute_url": "https://www.dtone.com/careers/apply?gh_jid=8034456003",
+ "data_compliance": [
+  {
+   "type": "gdpr",
+   "requires_consent": false,
+   "requires_processing_consent": false,
+   "requires_retention_consent": false,
+   "retention_period": null,
+   "demographic_data_consent_applies": false
+  }
+ ],
+ "internal_job_id": 5903544003,
+ "location": {
+  "name": "Manila, Manila, Philippines; Singapore, Central, Singapore"
+ },
+ "metadata": null,
+ "id": 8034456003,
+ "updated_at": "2026-10-30T04:30:23-04:00",
+ "requisition_id": "1504",
+ "title": "Data Engineer Lead",
+ "company_name": "DT One",
+ "first_published": "2026-10-19T05:40:59-04:00",
+ "language": "en",
+ "application_deadline": null,
+ "content": "&lt;p&gt;&lt;strong&gt;About the role&lt;/strong&gt;&lt;/p&gt;\n&lt;p&gt;DT One is seeking a highly driven, self-motivated Data Engineer Lead based in Singapore or Manila.&amp;nbsp;Designing, developing, and maintaining a data and AI platform that works at scale. Collaborate with Engineering Leads, Engineers, Data Scientists, Business Analysts, and other teams within DTOne to deliver a high-performing system that addresses daily operational challenges and supports organizational scalability.&lt;/p&gt;\n&lt;p&gt;&lt;strong&gt;Key responsibilities&lt;/strong&gt;&lt;/p&gt;\n&lt;ul&gt;\n&lt;li&gt;Design and build a highly reliable data lake operating at scale with a strong emphasis on data quality, integrity, and availability.&lt;/li&gt;\n&lt;li&gt;Build complex new data pipelines to continuously expand capabilities with new data sources.&lt;/li&gt;\n&lt;li&gt;Develop tools, internal libraries, automated ETL creation, and data exploration frameworks to empower Data Scientists, Business Analysts, and Engineers.&lt;/li&gt;\n&lt;li&gt;Migrate Machine Learning and Data Applications from POC/MVP stage to production grade (ensuring high availability, scalability, and security).&lt;/li&gt;\n&lt;li&gt;Architect and scale infrastructure for Generative AI, LLM deployment, model fine-tuning, and vector retrieval (RAG).&lt;/li&gt;\n&lt;li&gt;Monitor and maintain all data systems, including ETLs, Data Warehouses, and Data Applications.&lt;/li&gt;\n&lt;li&gt;Provide actionable insights on Data Governance, industry best practices, and large-scale processing.&lt;/li&gt;\n&lt;li&gt;Support cross-functional teams with guidance on data usage, processing, and platform adoption.&lt;/li&gt;\n&lt;/ul&gt;\n&lt;p&gt;&lt;strong&gt;Qualifications and Experience&lt;/strong&gt;&lt;/p&gt;",
+ "departments": [
+  {
+   "id": 4064021003,
+   "name": "Technology - DT One",
+   "child_ids": [],
+   "parent_id": 4064020003
+  }
+ ],
+ "offices": [
+  {
+   "id": 4034579003,
+   "name": "Philippines",
+   "location": "Manila, Manila, Philippines",
+   "child_ids": [
+    4034587003
+   ],
+   "parent_id": 4053941003
+  },
+  {
+   "id": 4012015003,
+   "name": "Singapore",
+   "location": "Singapore, Central, Singapore",
+   "child_ids": [],
+   "parent_id": 4053941003
+  }
+ ],
+ "ai_disclaimer": "<p>We use Greenhouse’s AI-powered Talent Matching tool to compare the information in your application with the requirements of the role. It supports our recruitment team in reviewing applications but does not automatically advance or reject candidates. All hiring decisions are made by our recruitment and hiring teams. You may opt out of AI-assisted review and request a manual review of your application.</p>",
+ "include_ai_disclaimer": true,
+ "ai_opt_out_request_url": "http://app3.greenhouse.io/ai_opt_out_request/job_post/8034456003/ai_opt_out"
+}

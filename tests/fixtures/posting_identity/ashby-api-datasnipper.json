@@ -1,0 +1,29 @@
+{
+ "jobs": [
+  {
+   "id": "7eb3169a-0851-4531-a9bf-57d302a3aafd",
+   "title": "Senior Technical Product Manager - Agent Builder",
+   "department": "Product",
+   "team": "Product Manager",
+   "employmentType": "FullTime",
+   "location": "Amsterdam",
+   "secondaryLocations": [],
+   "publishedAt": "2026-11-24T16:34:20.436+00:00",
+   "isListed": true,
+   "isRemote": true,
+   "workplaceType": "Hybrid",
+   "address": {
+    "postalAddress": {
+     "addressRegion": "Noord-Holland",
+     "addressCountry": "The Netherlands",
+     "addressLocality": "Amsterdam"
+    }
+   },
+   "jobUrl": "https://jobs.ashbyhq.com/datasnipper/7eb3169a-0851-4531-a9bf-57d302a3aafd",
+   "applyUrl": "https://jobs.ashbyhq.com/datasnipper/7eb3169a-0851-4531-a9bf-57d302a3aafd/application",
+   "descriptionHtml": "<p style=\"min-height:1.5em\">Auditors sign their name to every conclusion. An agent can do the heavy lifting, but only if the auditor can see how each conclusion was reached and trace it back to its source.</p><p style=\"min-height:1.5em\">Agent Builder is where firms turn their own procedures into agents their whole team can run, in Alwin by DataSnipper, our agentic automation platform for audit and finance. Built well, an agent makes quality a property of the procedure, not of who happened to be staffed on the engagement.</p><p style=\"min-height:1.5em\">You'll own Agent Builder and the agents firms build with it. Your users are the people at firms who build agents, and the methodology and quality teams who approve them for client work.</p><p style=\"min-height:1.5em\">This is a technical PM role. You'll shape the harness each agent runs in: the context it sees, the tools it uses, and where a person reviews its work. You'll own the feedback loops that improve agents after release. You'll work as a peer to the Agent Builder engineering team, and with our Agent Runtime and Evals teams here in Amsterdam.</p><h1></h1><p style=\"min-height:1.5em\"></p><h1><strong>About DataSnipper</strong></h1><p style=\"min-height:1.5em\"></p><p style=\"min-height:1.5em\"><em>The hardest AI problems aren't about getting an answer fast. They're about getting one people can trust.</em></p><p style=\"min-height:1.5em\">We believe trust is essential to how society works. Every day, we rely on information that's been independently verified, from financial statements to the products we buy, to the sustainability claims companies make. Behind that trust are audit and finance professionals who examine evidence, verify information and hold organizations accountable.</p><p style=\"min-height:1.5em\">At DataSnipper, we build AI solutions that empower those professionals. By making evidence easier to trace and verify, we help them focus on the judgment and expertise that make their work so important.</p>",
+   "descriptionPlain": "Auditors sign their name to every conclusion. An agent can do the heavy lifting, but only if the auditor can see how each conclusion was reached and trace it back to its source.\n\nAgent Builder is where firms turn their own procedures into agents their whole team can run, in Alwin by DataSnipper, our agentic automation platform for audit and finance. Built well, an agent makes quality a property of the procedure, not of who happened to be staffed on the engagement.\n\nYou'll own Agent Builder and the agents firms build with it. Your users are the people at firms who build agents, and the methodology and quality teams who approve them for client work.\n\nThis is a technical PM role. You'll shape the harness each agent runs in: the context it sees, the tools it uses, and where a person reviews its work. You'll own the feedback loops that improve agents after release. You'll work as a peer to the Agent Builder engineering team, and with our Agent Runtime and Evals teams here in Amsterdam.\n\n\n\n\n\n\n\nABOUT DATASNIPPER\n\n\n\nThe hardest AI problems aren't about getting an answer fast. They're about getting one people can trust.\n\nWe believe trust is essential to how society works. Every day, we rely on information that's been independently verified, from financial statements to the products we buy, to the sustainability claims companies make. Behind that trust are audit and finance professionals who examine evidence, verify information and hold organizations accountable.\n\nAt DataSnipper, we build AI solutions that empower those professionals. By making evidence easier to trace and verify, we help them focus on the judgment and expertise that make their work so important.\n\nFor our product and engineering team, this is where things get exciting. In audit, a plausible answer isn't good enough. Every output has to be explainable and traceable back to its source. We've just launched a brand new agentic platform, Alwin by DataSnipper. AI agents running in the cloud across hundreds of documents at once, reasoning across PDF, Word and Excel, with a full audit trail behind every step. There are lots of greenfield problems ahead, and real room to shape what we build and how we build it.\n\nAnd we build at scale. More than 600,000 professionals across 3,000+ organizations in 175 countries rely on DataSnipper, including Fortune 500 companies, government agencies and all Big Four audit firms. In 2025 alone, the DataSnipper platform delivered more than $1.4 billion in productivity savings "
+  }
+ ],
+ "apiVersion": "1"
+}

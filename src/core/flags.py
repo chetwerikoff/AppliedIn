@@ -44,6 +44,10 @@ def set_flag(name: str, value: str) -> None:
         _redis().hset(_KEY, name, value)
     except Exception:
         log.debug("set_flag failed", exc_info=True)
+    else:
+        # Pause, mode and concurrency decide what the idle apply loop may start.
+        from .apply_wake import wake
+        wake()
 
 
 def submit_review_enabled() -> bool:

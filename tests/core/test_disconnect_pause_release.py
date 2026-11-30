@@ -290,6 +290,10 @@ def test_release_check_runs_at_most_once_per_window(monkeypatch):
         clock["t"] += seconds
 
     monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: clock["t"], sleep=sleep))
+    # The paused loop now waits on a wake event instead of sleeping. Model a wake
+    # every POLL_INTERVAL so the cadence bound below is still what is under test.
+    monkeypatch.setattr(daemon, "_idle_wait", lambda stop, seconds: sleep(daemon.POLL_INTERVAL))
+    monkeypatch.setattr(flags, "get_flag", lambda name, default="": default)
 
     class FakeQueue:
         def __init__(self, *args, **kwargs):
@@ -312,3 +316,40 @@ def test_release_check_runs_at_most_once_per_window(monkeypatch):
 
     assert len(calls) == 5
     assert all(b - a >= daemon._RELEASE_CHECK_SECONDS for a, b in zip(calls, calls[1:]))
+
+
+def test_auto_pause_idle_wait_is_the_release_window_not_the_idle_interval(monkeypatch):
+    """A system pause must still be released within the release window, and any
+    other pause waits the long idle interval (#439)."""
+    waits = []
+
+    class FakeQueue:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def reset_leases(self):
+            return 0
+
+    def _wait(stop, seconds):
+        waits.append(seconds)
+        if len(waits) >= 2:
+            stop.set()
+
+    monkeypatch.setattr("core.apply_queue.ApplyQueue", FakeQueue)
+    monkeypatch.setattr(daemon, "make_stores", lambda: SimpleNamespace(
+        tracking=SimpleNamespace(r=None), queue=SimpleNamespace(drain=lambda q: []),
+        apply_queue=None))
+    monkeypatch.setattr(flags, "paused", lambda: True)
+    monkeypatch.setattr(flags, "apply_concurrency", lambda: 1)
+    monkeypatch.setattr(flags, "get_flag", lambda name, default="":
+                        flags.AUTO_PAUSE_MARKER if name == "paused_auto" else default)
+    monkeypatch.setattr(daemon, "_release_auto_pause_if_connected", lambda: False)
+    monkeypatch.setattr(daemon, "paused_dispatchable", lambda q, reason: None)
+    monkeypatch.setattr(daemon, "_idle_wait", _wait)
+    daemon._apply_loop()
+    assert waits[0] == daemon._RELEASE_CHECK_SECONDS
+
+    waits.clear()
+    monkeypatch.setattr(flags, "get_flag", lambda name, default="": default)
+    daemon._apply_loop()
+    assert waits[0] == daemon.APPLY_IDLE_INTERVAL

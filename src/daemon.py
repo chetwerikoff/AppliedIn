@@ -55,6 +55,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--synthetic-browser-fixture"]:
 from core.logging import get_logger
 from core.stores import make_stores
 from core.ids import is_internal_pk
+from core.apply_wake import wake
 
 log = get_logger(__name__)
 
@@ -63,6 +64,11 @@ POLL_INTERVAL = int(os.environ.get("APPLIEDIN_POLL_INTERVAL_SEC", "5"))
 # The Career Ops schedule has a six hour granularity; checking it every poll only
 # burned CPU under the GIL (#427).
 SCHEDULE_CHECK_INTERVAL = 60
+# With nothing dispatchable the apply loop sleeps this long, not POLL_INTERVAL.
+# A 5 s tick cost ~66 CPU-s/hour under the GIL while the code apply path was idle
+# (#439). In-process writers wake it at once (core.apply_wake); a writer in
+# another process is seen within this interval.
+APPLY_IDLE_INTERVAL = 60.0
 WEB_PORT = int(os.environ.get("APPLIEDIN_WEB_PORT", "8787"))
 
 
@@ -379,6 +385,22 @@ def paused_dispatchable(q: Any, reason: str) -> dict | None:
     return q.next(requested_only=True)
 
 
+def _idle_wait(stop_event: threading.Event, seconds: float) -> None:
+    """Sleep up to `seconds`; return early on a wake signal or on shutdown.
+
+    Waits in short slices so a stop is honoured within a second. A blocked wait
+    uses no CPU, which is the point of replacing the 5 s poll.
+    """
+    from core.apply_wake import APPLY_WAKE
+
+    deadline = time.monotonic() + seconds
+    while not stop_event.is_set() and not APPLY_WAKE.is_set():
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return
+        APPLY_WAKE.wait(min(left, 1.0))
+
+
 def _apply_loop(stop_event: threading.Event | None = None) -> None:
     """APPLY worker — its own thread, so a slow browser apply never blocks the
     evaluate worker.
@@ -396,6 +418,7 @@ def _apply_loop(stop_event: threading.Event | None = None) -> None:
     from agent.run import run_queued
     from core import flags
     from core.apply_queue import ApplyQueue
+    from core.apply_wake import APPLY_WAKE
 
     stores = make_stores()
     q = ApplyQueue(stores.tracking.r)
@@ -416,6 +439,9 @@ def _apply_loop(stop_event: threading.Event | None = None) -> None:
         running: set = set()
         last_release_check = float("-inf")
         while not stop_event.is_set():
+            # Clear BEFORE looking, so a put that lands mid pass leaves the event
+            # set and the wait below returns at once instead of losing the wake.
+            APPLY_WAKE.clear()
             running = {f for f in running if not f.done()}
             # Fold in anything the old flat queue still holds, so an upgrade never
             # strands work someone already approved. It runs while paused too: a
@@ -436,7 +462,15 @@ def _apply_loop(stop_event: threading.Event | None = None) -> None:
                     item = paused_dispatchable(q, flags.get_flag("paused_reason"))
                 if item:
                     running.add(pool.submit(_run_one, item))
-                time.sleep(POLL_INTERVAL)
+                    time.sleep(POLL_INTERVAL)
+                else:
+                    # A pause the system set must keep checking whether the
+                    # browser is back, on the release window; any other pause
+                    # has nothing to look at until a wake.
+                    auto = flags.get_flag("paused_auto") == flags.AUTO_PAUSE_MARKER
+                    _idle_wait(stop_event, POLL_INTERVAL if running
+                               else min(APPLY_IDLE_INTERVAL, _RELEASE_CHECK_SECONDS)
+                               if auto else APPLY_IDLE_INTERVAL)
                 continue
 
             # Recovery runs FIRST and in every mode. It used to sit after the
@@ -453,7 +487,10 @@ def _apply_loop(stop_event: threading.Event | None = None) -> None:
             # application that stopped to ask a question and has been answered.
             item = next_dispatchable(q, flags.apply_mode())
             if not item:
-                time.sleep(POLL_INTERVAL)
+                # Work in flight keeps the short tick (a slot may free); with
+                # nothing running there is nothing to look at until a wake.
+                _idle_wait(stop_event, POLL_INTERVAL if running
+                           else APPLY_IDLE_INTERVAL)
                 continue
             running.add(pool.submit(_run_one, item))
 
@@ -596,6 +633,7 @@ def process_backlog_once(companies: list | None = None,
             # Scoped run: out of scope jobs go back untouched for a later pass.
             if not _in_scope(row.get("company")):
                 stores.queue.enqueue(stores.apply_queue, it)
+                wake()
                 continue
         q.put(pk, row.get("company", ""))
         applied += 1
@@ -628,6 +666,7 @@ def _recover_orphans(stores) -> None:  # noqa: ANN001
                 continue
             stores.tracking.set_status(pk, Status.TAILORED)
             stores.queue.enqueue(stores.apply_queue, {"pk": pk})
+            wake()
             release_claim(pk, stores)
             n += 1
         elif st == "tailoring":  # score/tailor was killed mid-run → back to found

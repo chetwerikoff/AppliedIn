@@ -930,7 +930,7 @@ def _visible(page):
 
 
 def test_437_checkbox_before_submit_is_one_challenge_and_solves():
-    # UMO / Cake: anchor drawn by render(), no marked owner, popup closed.
+    # Synthetic DOM: anchor drawn by render(), no marked owner, popup closed.
     page = _node(_rendered(popup="hidden"), inject=True)
     assert len(page["detection"]["found"]) == 1
     challenge = cs.pick_challenge(page["detection"]["found"])

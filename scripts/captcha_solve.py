@@ -22,7 +22,10 @@ Exit codes:
     4  unsupported or ambiguous widget (hand the tab to the owner)
     5  solver or browser error (hand the tab to the owner)
 
-Every run appends one line (no token) to <local_dir>/captcha-log.jsonl.
+Every run appends one line (no token) to <local_dir>/captcha-log.jsonl. A
+refusal also records `check` (which test fired: visible_count, receiver_count,
+sitekey_missing, ...) and a bounded summary of what the scan found (kinds,
+frames, visible, receiverCount, sitekey present), never a URL, key or token.
 """
 
 from __future__ import annotations
@@ -134,7 +137,28 @@ SCAN_JS = r"""(()=>{
        action:u.searchParams.get('action')||'',cdata:u.searchParams.get('cdata')||''};}
    return null;
  };
- const callbacks=(w,owner,receiver)=>{
+ // The anchor iframe element is referenced by its widget's grecaptcha client,
+ // which also holds the page's render() callback. Identity, never position.
+ const anchorCallbacks=(w,anchor)=>{
+   const out=[],clients=w.___grecaptcha_cfg&&w.___grecaptcha_cfg.clients;
+   if(!anchor||!clients)return out;
+   for(const id of Object.keys(clients)){
+     const seen=new Set(),cbs=[];let hit=false;
+     const walk=(o,path,d)=>{
+       if(!o||typeof o!=='object'||d>5||seen.has(o))return;seen.add(o);
+       for(const k of Object.keys(o)){
+         let v;try{v=o[k]}catch(_){continue}
+         if(v===anchor){hit=true;continue}
+         if(k==='callback'){cbs.push(['anchor:'+id+':'+path+'.'+k,typeof v==='string'?w[v]:v]);continue}
+         if(v&&typeof v==='object'&&!v.nodeType)walk(v,path+'.'+k,d+1);
+       }
+     };
+     try{walk(clients[id],'root',0)}catch(_){continue}
+     if(hit)for(const [label,fn] of cbs)out.push({label,fn});
+   }
+   return out;
+ };
+ const callbacks=(w,owner,receiver,anchor)=>{
    const refs=[], hints=[];
    const add=(label,fn)=>{if(typeof fn==='function'&&!refs.some(x=>x.fn===fn))refs.push({label,fn})};
    for(const e of [owner,receiver]){
@@ -153,6 +177,7 @@ SCAN_JS = r"""(()=>{
        }
      };walk(root,'root',0);
    }
+   for(const x of anchorCallbacks(w,anchor))add(x.label,x.fn);
    return {refs,hints};
  };
  // This WeakMap preserves callable reference identity between evaluations in
@@ -223,8 +248,13 @@ SCAN_JS = r"""(()=>{
      if(!c.ownerWitness)c.invalid=true;
      owners.push({c,e,w,d});add(c,{owner:e,w,d});
    });
-   const iframes=Array.from(d.querySelectorAll('iframe'));
-   iframes.forEach((f,i)=>{
+   // A popup (bframe) attaches to an anchor that was already seen, wherever the
+   // popup sits in the document, so provider frames are scanned popup-last.
+   const isPopup=f=>{try{const q=provider(new URL(attr(f,'src'),String(w.location.href)));
+     return !!q&&q.kind==='recaptcha'&&q.frame==='bframe'}catch(_){return false}};
+   const iframes=Array.from(d.querySelectorAll('iframe')).map((f,i)=>({f,i}))
+     .sort((a,b)=>(isPopup(a.f)?1:0)-(isPopup(b.f)?1:0)||a.i-b.i);
+   iframes.forEach(({f,i})=>{
      const src=attr(f,'src'),fpath=path+'/iframe:'+i+':'+attr(f,'id')+':'+attr(f,'name')+'|src:'+src;
      let u;try{u=new URL(src,String(w.location.href))}catch(_){u=null}
      const p=u?provider(u):null;
@@ -241,6 +271,14 @@ SCAN_JS = r"""(()=>{
          const virtual=owners.filter(o=>o.c.kind===p.kind&&o.c.virtual&&o.c.sitekey===p.sitekey);
          if(p.frame==='bframe'&&virtual.length===1)target=virtual[0];
        }
+       if(!target&&p.kind==='recaptcha'&&p.frame==='bframe'&&p.sitekey){
+         // reCAPTCHA appends its popup to <body>, outside the widget. It joins
+         // a widget only when exactly one reCAPTCHA of this document has the
+         // popup's sitekey and no popup yet; a second one stays a distinct,
+         // ambiguous challenge.
+         const same=owners.filter(o=>o.c.kind==='recaptcha'&&o.c.sitekey===p.sitekey);
+         if(same.length===1&&!same[0].c.providerFrames.some(x=>x.frame==='bframe'))target=same[0];
+       }
        if(!target){
          const c={id:path+'|provider:'+i,kind:p.kind,sitekey:p.sitekey,visible:false,
            size:p.size||'',enterprise:!!p.enterprise,frame:p.frame||'',action:p.action||'',
@@ -256,6 +294,8 @@ SCAN_JS = r"""(()=>{
        // distinct instances even when their provider and sitekey agree.
        if(p.frame==='anchor'&&c.providerFrames.some(frame=>frame.frame==='anchor'&&frame.path!==fpath))
          c.invalid=true;
+       if(p.frame==='anchor'&&!target.anchor)target.anchor=f;
+       if(!c.size&&p.size)c.size=p.size;
        c.providerFrames.push({path:fpath,src:String(u.href),visible:vis,frame:p.frame||'',witness:frameWitness});
        c.visible=c.visible||vis && (p.frame!=='anchor'||c.size!=='invisible');
        c.enterprise=!!(c.enterprise||p.enterprise);
@@ -265,7 +305,9 @@ SCAN_JS = r"""(()=>{
          if(p[name]&&c[name]&&c[name]!==p[name])c.invalid=true;
          else if(p[name])c[name]=p[name];
        }
-       if(p.frame==='bframe')c.frame='bframe';
+       // Only an open popup makes an invisible widget a live challenge; a
+       // hidden bframe is present on every reCAPTCHA page.
+       if(p.frame==='bframe'){if(vis)c.frame='bframe'}
        else if(!c.frame)c.frame=p.frame||'';
        return;
      }
@@ -294,12 +336,23 @@ SCAN_JS = r"""(()=>{
        const container=typeof o.e.closest==='function'?o.e.closest('form,[data-captcha-container]'):null;
        if(container)receivers=Array.from(container.querySelectorAll(sel));
      }
+     if(!receivers.length&&!o.e&&o.anchor){
+       // Widgets drawn by grecaptcha.render() have no marked owner element.
+       // Their response field sits beside the anchor under a shared wrapper:
+       // the nearest ancestor holding any response field decides, and it must
+       // hold exactly one. The scan stops at the form.
+       for(let n=o.anchor.parentElement;n&&n.tagName!=='BODY'&&n.tagName!=='HTML';n=n.parentElement){
+         const found=Array.from(n.querySelectorAll(sel));
+         if(found.length){receivers=found;break}
+         if(n.tagName==='FORM')break;
+       }
+     }
      c.receiverCount=receivers.length;
      if(receivers.length===1){
        c.receiver=path+'|field:'+key(receivers[0]);
        c.receiverWitness=nodeWitness(w,receivers[0]);
        if(!c.receiverWitness)c.invalid=true;
-       const cb=callbacks(w,o.e,receivers[0]);
+       const cb=callbacks(w,o.e,receivers[0],o.anchor);
        markCallbacks(c,cb,w);
        Object.assign(handles[c.id],{receiver:receivers[0],callbacks:cb.refs});
      }
@@ -317,8 +370,18 @@ SCAN_JS = r"""(()=>{
      const inputSel='input[data-captcha-answer],input[name="captcha"],input[name="captcha_answer"],input[id*="captcha" i]';
      // A CSS-hidden or read-only decoy is not the answer receiver the operator
      // sees; binding it would pay for and write a field the challenge excludes.
-     const answers=Array.from((owner||img.parentElement||d).querySelectorAll(inputSel))
-       .filter(e=>e!==img&&e.type!=='hidden'&&e.type!=='password'&&!e.disabled&&!e.readOnly&&shown(w,e));
+     const usable=e=>e!==img&&e.type!=='hidden'&&e.type!=='password'&&!e.disabled&&!e.readOnly&&shown(w,e);
+     let answers=Array.from((owner||img.parentElement||d).querySelectorAll(inputSel)).filter(usable);
+     if(!answers.length){
+       // Unnamed answer field (Zoho Recruit: no name or id, placeholder only):
+       // accept the one plain text input inside the nearest ancestor that is
+       // itself named for the CAPTCHA, never anything wider than that.
+       for(let n=img.parentElement;n&&n.tagName!=='BODY'&&n.tagName!=='HTML'&&n.tagName!=='FORM';n=n.parentElement){
+         if(!/captcha/i.test(String(n.className||'')+' '+attr(n,'id')+' '+attr(n,'aria-label')+' '+n.tagName))break;
+         const near=Array.from(n.querySelectorAll('input')).filter(e=>usable(e)&&e.type==='text');
+         if(near.length){answers=near;break}
+       }
+     }
      const id=path+'|image:'+key(img),c={id,kind:'image',sitekey:'',visible:true,frame:'',
        receiver:'',receiverCount:answers.length,callbacks:[],callbackHints:[],body:'',
        ownerWitness:nodeWitness(w,img),receiverWitness:'',
@@ -460,10 +523,14 @@ INJECT_JS = r"""((approved,selected,answer)=>{
 
 
 class CaptchaError(Exception):
-    def __init__(self, code: int, reason: str):
+    def __init__(self, code: int, reason: str, check: str = "", detail: dict | None = None):
         super().__init__(reason)
         self.code = code
         self.reason = reason
+        # Which internal check refused, plus counts and flags only. Never a
+        # URL, key, token, image or page text.
+        self.check = check
+        self.detail = detail or {}
 
 
 # ---------------------------------------------------------------- local state
@@ -547,8 +614,55 @@ def guard(url: str, has_password: bool, child: bool = False) -> None:
         raise CaptchaError(EXIT_REFUSED, "password field")
 
 
+_KINDS = {"recaptcha", "turnstile", "hcaptcha", "image"}
+_FRAMES = {"anchor", "bframe", "other"}
+
+
+def _count(value) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 99 else -1
+
+
+def describe_found(found) -> list[dict]:
+    """Bounded, secret-free summary of what the scanner found, for the log.
+
+    Only enumerated names, booleans and small counts. No URL, sitekey value,
+    callback label, image or page text.
+    """
+    out = []
+    for item in found[:12] if isinstance(found, list) else []:
+        if not isinstance(item, dict):
+            continue
+        frames = [
+            {"frame": f.get("frame") if f.get("frame") in _FRAMES else "other", "visible": bool(f.get("visible"))}
+            for f in (item.get("providerFrames") or [])[:6]
+            if isinstance(f, dict)
+        ]
+        entry = {
+            "kind": item.get("kind") if item.get("kind") in _KINDS else "other",
+            "visible": bool(item.get("visible")),
+            "frame": item.get("frame") if item.get("frame") in _FRAMES else "",
+            "invisible": item.get("size") == "invisible",
+            "sitekey": bool(item.get("sitekey")),
+            "receiverCount": _count(item.get("receiverCount")),
+            "invalid": bool(item.get("invalid")),
+            "frames": frames,
+        }
+        if item.get("kind") == "image":
+            entry["imageStatus"] = "ok" if item.get("imageStatus") == "ok" else "unreadable"
+        out.append(entry)
+    return out
+
+
+def _refuse(code: int, reason: str, check: str, found: list[dict], **extra) -> CaptchaError:
+    return CaptchaError(code, reason, check, {**extra, "found": describe_found(found)})
+
+
 def pick_challenge(found: list[dict]) -> dict:
-    """Select one visible logical widget, not one (kind, sitekey) pair."""
+    """Select one visible logical widget, not one (kind, sitekey) pair.
+
+    Every refusal names the check that fired (CaptchaError.check/detail) so the
+    run log says why, not only that the widget was unsupported.
+    """
     visible = []
     for item in found:
         if not item.get("visible"):
@@ -557,21 +671,24 @@ def pick_challenge(found: list[dict]) -> dict:
             continue
         visible.append(item)
     if not visible:
-        raise CaptchaError(EXIT_NONE, "no_visible_challenge")
+        raise _refuse(EXIT_NONE, "no_visible_challenge", "no_visible", found, visible_count=0)
     if len(visible) != 1:
-        raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "visible_count", found,
+                      visible_count=len(visible))
     chosen = dict(visible[0])
-    if chosen.get("kind") == "hcaptcha" or chosen.get("invalid"):
-        raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+    if chosen.get("kind") == "hcaptcha":
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "hcaptcha", found, visible_count=1)
+    if chosen.get("invalid"):
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "invalid_binding", found, visible_count=1)
     if chosen.get("kind") not in {"recaptcha", "turnstile", "image"}:
-        raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "kind", found, visible_count=1)
     if chosen["kind"] == "image":
         if chosen.get("imageStatus") != "ok":
-            raise CaptchaError(EXIT_UNSUPPORTED, "image_unreadable")
+            raise _refuse(EXIT_UNSUPPORTED, "image_unreadable", "image_status", found, visible_count=1)
     elif not chosen.get("sitekey"):
-        raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "sitekey_missing", found, visible_count=1)
     if chosen.get("receiverCount") != 1 or not chosen.get("receiver"):
-        raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+        raise _refuse(EXIT_UNSUPPORTED, "unsupported_widget", "receiver_count", found, visible_count=1)
     return chosen
 
 
@@ -583,7 +700,11 @@ def build_task(challenge: dict, url: str) -> dict:
             "websiteURL": url,
             "websiteKey": challenge["sitekey"],
         }
-        if challenge.get("size") == "invisible" or challenge.get("frame") == "bframe":
+        # A popup alone does not make a widget invisible: a visible checkbox
+        # opens the same bframe when it asks for an image grid.
+        if challenge.get("size") == "invisible" or (
+            challenge.get("frame") == "bframe" and challenge.get("size") not in ("normal", "compact")
+        ):
             task["isInvisible"] = True
         if challenge.get("enterprise"):
             if challenge.get("s"):
@@ -745,7 +866,8 @@ def run(session: str, tab: str | None, dry_run: bool, base: Path) -> tuple[int, 
         url = page.get("url", "")
         frames = page.get("frames")
         if not isinstance(frames, list) or not frames or frames[0].get("url") != url:
-            raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+            raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget", "frame_snapshot",
+                               {"frames": len(frames) if isinstance(frames, list) else -1})
         for index, frame in enumerate(frames):
             furl = frame.get("url", "")
             try:
@@ -756,7 +878,9 @@ def run(session: str, tab: str | None, dry_run: bool, base: Path) -> tuple[int, 
                     EXIT_REFUSED, f"protected_page: {exc.reason} in frame {frame_label(furl)}"
                 ) from None
         if page.get("opaque"):
-            raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget")
+            raise CaptchaError(EXIT_UNSUPPORTED, "unsupported_widget", "opaque_frame",
+                               {"opaque": len(page["opaque"]),
+                                "found": describe_found(page.get("found") or [])})
         challenge = pick_challenge(page.get("found") or [])
         task = build_task(challenge, url)
         log.update(kind=challenge["kind"], task_type=task["type"])
@@ -799,6 +923,9 @@ def run(session: str, tab: str | None, dry_run: bool, base: Path) -> tuple[int, 
         return EXIT_OK, log
     except CaptchaError as exc:
         log.update(result="refused" if exc.code == EXIT_REFUSED else "failed", reason=exc.reason)
+        if exc.check:
+            log["check"] = exc.check
+            log.update(exc.detail)
         return exc.code, log
     except Exception:
         log.update(result="failed", reason="browser_error")

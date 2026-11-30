@@ -710,7 +710,7 @@ def _manual_role_identity(url: str) -> dict | None:
             posting = parts[1]
 
     if ats != "custom":
-        # An Ashby org slug may be a registered domain (jobs.ashbyhq.com/taxfix.com/...):
+        # An Ashby org slug may be a registered domain (jobs.ashbyhq.com/example.com/...):
         # the API serves exactly that slug, so refusing the dot made the row unresolvable.
         tenant_token = (re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
                         if ats == "ashby" else token)

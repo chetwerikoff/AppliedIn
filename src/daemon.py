@@ -204,21 +204,23 @@ def _worker_loop(stop_event: threading.Event | None = None) -> None:
 
     stores = make_stores()
     while not stop_event.is_set():
-        if flags.paused():
+        try:
+            if flags.paused():
+                time.sleep(POLL_INTERVAL)
+                continue
+            items = stores.queue.drain(stores.tailor_queue)
+            pks = [pk for it in items if (pk := it.get("pk"))]
+            if pks:
+                log.info("evaluate: %d job(s), %d lanes", len(pks), _EVAL_LANES)
+                with ThreadPoolExecutor(max_workers=_EVAL_LANES,
+                                        thread_name_prefix="eval") as pool:
+                    list(pool.map(_evaluate_one, pks))
+            else:  # queue idle → keep the backlog moving (both modes)
+                _sweep_found(stores)
+        except Exception:
+            log.exception("evaluate worker iteration failed")
             time.sleep(POLL_INTERVAL)
             continue
-        items = stores.queue.drain(stores.tailor_queue)
-        pks = [pk for it in items if (pk := it.get("pk"))]
-        if pks:
-            log.info("evaluate: %d job(s), %d lanes", len(pks), _EVAL_LANES)
-            with ThreadPoolExecutor(max_workers=_EVAL_LANES,
-                                    thread_name_prefix="eval") as pool:
-                list(pool.map(_evaluate_one, pks))
-        else:  # queue idle → keep the backlog moving (both modes)
-            try:
-                _sweep_found(stores)
-            except Exception:
-                log.exception("backlog sweep failed")
         time.sleep(POLL_INTERVAL)
 
 

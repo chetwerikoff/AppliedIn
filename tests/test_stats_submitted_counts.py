@@ -128,6 +128,7 @@ def fixed_local_time(monkeypatch):
 @pytest.fixture
 def stats_client(monkeypatch):
     tracking = _Tracking()
+    health_redis = fakeredis.FakeRedis(decode_responses=True)
     monkeypatch.setattr(server, "make_stores",
                         lambda settings: SimpleNamespace(tracking=tracking))
     from tools import submit_review
@@ -140,6 +141,7 @@ def stats_client(monkeypatch):
     from tools import browser_runtime
     import core.apply_queue as apply_queue
 
+    monkeypatch.setattr(flags, "_redis", lambda: health_redis)
     monkeypatch.setattr(preparation, "snapshot", lambda: [])
     monkeypatch.setattr(handler, "scanning", lambda: [])
     monkeypatch.setattr(handler, "active", lambda: False)
@@ -147,7 +149,6 @@ def stats_client(monkeypatch):
     for name, value in {
         "llm_error": None, "paused": False, "apply_mode": "manual",
         "submit_review_enabled": False, "browser_headless": False,
-        "workers_down": [],
     }.items():
         monkeypatch.setattr(flags, name, lambda value=value: value)
 
@@ -370,3 +371,23 @@ def test_every_api_route_reports_thread_cpu():
     routes = [r for r in app.routes if isinstance(r, APIRoute)]
     assert routes
     assert all(getattr(r.dependant.call, "_cpu_timed", False) for r in routes)
+
+
+@pytest.mark.parametrize("workers,stale,expected", [
+    (["evaluate"], False, []),
+    (["discovery", "evaluate"], False, []),
+    (["evaluate", "apply"], False, []),
+    (["apply"], False, ["evaluate"]),
+    (None, False, ["daemon"]),
+    (["evaluate"], True, ["daemon"]),
+])
+def test_stats_worker_health_without_apply(stats_client, monkeypatch, workers, stale, expected):
+    from core import flags
+
+    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "off")
+    client, _tracking = stats_client
+    if workers is not None:
+        flags.beat_workers(workers, now=time.time() - (600 if stale else 0))
+    response = client.get("/stats")
+    assert response.status_code == 200
+    assert response.json()["workers_down"] == expected

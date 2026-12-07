@@ -3,7 +3,7 @@
 One process that does what cloud splits across managed triggers:
   • the WEB UI + API      (cloud: Vercel + API Gateway)  -> serves the dashboard
   • a discovery "cron"    (cloud: EventBridge)           -> find + enqueue
-  • a queue "event source"(cloud: SQS -> agent.run)      -> apply per job
+  • a queue "event source"(cloud: SQS -> agent.run)      -> prepare per job
 
 Same functions the cloud triggers call — only the scheduling differs. Run it:
 
@@ -20,7 +20,6 @@ import os
 import signal
 import threading
 import time
-from typing import Any
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -55,7 +54,6 @@ if __name__ == "__main__" and sys.argv[1:] == ["--synthetic-browser-fixture"]:
 from core.logging import get_logger
 from core.stores import make_stores
 from core.ids import is_internal_pk
-from core.apply_wake import wake
 
 log = get_logger(__name__)
 
@@ -64,11 +62,6 @@ POLL_INTERVAL = int(os.environ.get("APPLIEDIN_POLL_INTERVAL_SEC", "5"))
 # The Career Ops schedule has a six hour granularity; checking it every poll only
 # burned CPU under the GIL (#427).
 SCHEDULE_CHECK_INTERVAL = 60
-# With nothing dispatchable the apply loop sleeps this long, not POLL_INTERVAL.
-# A 5 s tick cost ~66 CPU-s/hour under the GIL while the code apply path was idle
-# (#439). In-process writers wake it at once (core.apply_wake); a writer in
-# another process is seen within this interval.
-APPLY_IDLE_INTERVAL = 60.0
 WEB_PORT = int(os.environ.get("APPLIEDIN_WEB_PORT", "8787"))
 
 
@@ -312,36 +305,6 @@ def _reclaim_orphans(stores, q) -> None:  # noqa: ANN001
                     "running (row was %r)", company, pk, int((now - first) / 60), st)
 
 
-def auto_dispatch_allowed(mode: str) -> bool:
-    """Whether the apply worker may take work off the queue by itself.
-
-    The tailor now puts every finished job in the queue, so draining it
-    automatically in GATED mode would submit applications nobody approved — the
-    queue would have quietly become an auto-apply pipeline. In gated mode it is a
-    waiting room the owner empties with Process, per company.
-
-    `assisted` is excluded for a different reason: those applications are finished
-    by hand in the owner's own browser, so there is nothing for the worker to do.
-    """
-    return mode == "auto"
-
-
-def next_dispatchable(q: Any, mode: str) -> dict | None:
-    """The next application this worker may start, given the board's mode.
-
-    In gated (and assisted) mode this is restricted to an application the owner
-    has just answered a question for. Everything else keeps waiting for Process,
-    which is the whole point of gated mode: the tailor queues every finished job,
-    so draining the queue by itself would submit applications nobody approved.
-
-    An answered question is not that. That job was already started by the owner,
-    the browser already filled the form, and it stopped on a single field with no
-    approved answer. Continuing it authorises nothing new — and leaving it to sit
-    is what made answering a gate look like it did nothing at all.
-    """
-    return q.next(priority_only=not auto_dispatch_allowed(mode))
-
-
 _RELEASE_CHECK_SECONDS = 30.0
 
 
@@ -370,131 +333,6 @@ def _release_auto_pause_if_connected() -> bool:
         log.info("RESUMED applying: the browser is connected again")
         return True
     return False
-
-
-def paused_dispatchable(q: Any, reason: str) -> dict | None:
-    """What may start while applying is paused: only roles the owner pressed Apply on.
-
-    Pressing Apply is a manual instruction for that exact role, and it has always
-    run through an owner's pause (see `career_apply.run_selected`). Leaving it to
-    the pause meant a browser fault mid run parked it until someone approved it
-    again, which is how two roles sat for twelve days waiting on a question
-    nobody was asked. A pause the SYSTEM set still holds: `reason` is set only for
-    a disconnected extension or a signed-out CLI, and every attempt would fail.
-    """
-    if reason:
-        return None
-    return q.next(requested_only=True)
-
-
-def _idle_wait(stop_event: threading.Event, seconds: float) -> None:
-    """Sleep up to `seconds`; return early on a wake signal or on shutdown.
-
-    Waits in short slices so a stop is honoured within a second. A blocked wait
-    uses no CPU, which is the point of replacing the 5 s poll.
-    """
-    from core.apply_wake import APPLY_WAKE
-
-    deadline = time.monotonic() + seconds
-    while not stop_event.is_set() and not APPLY_WAKE.is_set():
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return
-        APPLY_WAKE.wait(min(left, 1.0))
-
-
-def _apply_loop(stop_event: threading.Event | None = None) -> None:
-    """APPLY worker — its own thread, so a slow browser apply never blocks the
-    evaluate worker.
-
-    Runs up to _APPLY_CONCURRENCY applications at once, never two to the same
-    company: the queue leases a company while one of its jobs is in flight. Work
-    starts the moment a slot frees, with no pacing.
-
-    A retryable failure goes back with backoff; a terminal one never does. See
-    core.apply_queue — an unconfirmed submit in particular must reach the owner
-    rather than be retried, since it may already have gone through.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    from agent.run import run_queued
-    from core import flags
-    from core.apply_queue import ApplyQueue
-    from core.apply_wake import APPLY_WAKE
-
-    stores = make_stores()
-    q = ApplyQueue(stores.tracking.r)
-    # Leases describe what is running NOW, and nothing is running in a process
-    # that has just started. Without this a crash mid apply would block that
-    # company for good.
-    if (freed := q.reset_leases()):
-        log.info("released %d stale company lease(s) from a previous run", freed)
-
-    def _run_one(item: dict) -> None:
-        run_queued(item, q)   # shared with the dashboard's per company drain
-
-    # Sized to the ceiling; the live flag is enforced per dispatch below, so
-    # turning concurrency down takes effect on the next application rather than
-    # needing a restart.
-    stop_event = stop_event or threading.Event()
-    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="apply") as pool:
-        running: set = set()
-        last_release_check = float("-inf")
-        while not stop_event.is_set():
-            # Clear BEFORE looking, so a put that lands mid pass leaves the event
-            # set and the wait below returns at once instead of losing the wake.
-            APPLY_WAKE.clear()
-            running = {f for f in running if not f.done()}
-            # Fold in anything the old flat queue still holds, so an upgrade never
-            # strands work someone already approved. It runs while paused too: a
-            # role requeued after a browser fault arrives here, and it must keep
-            # the mark that the owner asked for it.
-            for it in stores.queue.drain(stores.apply_queue):
-                if (pk := it.get("pk")):
-                    row = stores.tracking.get(pk) or {}
-                    q.put(pk, row.get("company", ""),
-                          requested=bool(row.get("apply_requested_at")))
-            if flags.paused():
-                if time.monotonic() - last_release_check >= _RELEASE_CHECK_SECONDS:
-                    last_release_check = time.monotonic()
-                    if _release_auto_pause_if_connected():
-                        continue
-                item = None
-                if len(running) < flags.apply_concurrency():
-                    item = paused_dispatchable(q, flags.get_flag("paused_reason"))
-                if item:
-                    running.add(pool.submit(_run_one, item))
-                    time.sleep(POLL_INTERVAL)
-                else:
-                    # A pause the system set must keep checking whether the
-                    # browser is back, on the release window; any other pause
-                    # has nothing to look at until a wake.
-                    auto = flags.get_flag("paused_auto") == flags.AUTO_PAUSE_MARKER
-                    _idle_wait(stop_event, POLL_INTERVAL if running
-                               else min(APPLY_IDLE_INTERVAL, _RELEASE_CHECK_SECONDS)
-                               if auto else APPLY_IDLE_INTERVAL)
-                continue
-
-            # Recovery runs FIRST and in every mode. It used to sit after the
-            # dispatch checks, so adding the gated guard above it stranded every
-            # orphan in gated mode: a job whose worker was killed stayed leased,
-            # left the queue, and nothing ever put it back. That is the failure
-            # that looks like a company quietly disappearing from the queue.
-            _reclaim_orphans(stores, q)
-            if len(running) >= flags.apply_concurrency():
-                time.sleep(POLL_INTERVAL)      # at the limit; let one finish
-                continue
-            # Gated mode no longer means "do not look at the queue". It means the
-            # worker may take ONLY what the owner has already acted on — an
-            # application that stopped to ask a question and has been answered.
-            item = next_dispatchable(q, flags.apply_mode())
-            if not item:
-                # Work in flight keeps the short tick (a slot may free); with
-                # nothing running there is nothing to look at until a wake.
-                _idle_wait(stop_event, POLL_INTERVAL if running
-                           else APPLY_IDLE_INTERVAL)
-                continue
-            running.add(pool.submit(_run_one, item))
 
 
 def run_discovery_once(only: list[str] | None = None, profile_id: str = "",
@@ -619,11 +457,7 @@ def process_backlog_once(companies: list | None = None,
     if prepare_only:
         return {"evaluated": evaluated, "applied": 0}
 
-    # 2) APPLY — hand everything to the SAME queue the apply worker drains, rather
-    # than applying here. Two code paths applying concurrently was the actual
-    # concurrency bug: each respected its own limit and neither knew about the
-    # other, so a process run and the worker could drive the same company at once.
-    from core import flags as _f
+    # Hand prepared work to the shared queue for explicit company processing.
     from core.apply_queue import ApplyQueue
 
     q = ApplyQueue(stores.tracking.r)
@@ -635,14 +469,11 @@ def process_backlog_once(companies: list | None = None,
             # Scoped run: out of scope jobs go back untouched for a later pass.
             if not _in_scope(row.get("company")):
                 stores.queue.enqueue(stores.apply_queue, it)
-                wake()
                 continue
-        q.put(pk, row.get("company", ""))
+        q.put(pk, row.get("company", ""), requested=bool(row.get("apply_requested_at")))
         applied += 1
     if applied:
-        log.info("process: queued %d application(s) — the apply worker drains them "
-                 "%d at a time, never two to one company", applied,
-                 _f.apply_concurrency())
+        log.info("process: queued %d application(s) for explicit processing", applied)
 
     result = {"evaluated": evaluated, "applied": applied}
     log.info("process backlog done: %s", result)
@@ -652,7 +483,7 @@ def process_backlog_once(companies: list | None = None,
 def _recover_orphans(stores) -> None:  # noqa: ANN001
     """On startup, any SUBMITTING job is an ORPHAN — its browser apply was killed
     by the last restart, so it never finished. Reset it to TAILORED and re-queue it
-    so the apply worker retries it. Nothing stays stuck in 'applying' forever."""
+    for explicit processing. Nothing stays stuck in 'applying' forever."""
     from agent.run import release_claim
     from core.models import Status
 
@@ -668,7 +499,6 @@ def _recover_orphans(stores) -> None:  # noqa: ANN001
                 continue
             stores.tracking.set_status(pk, Status.TAILORED)
             stores.queue.enqueue(stores.apply_queue, {"pk": pk})
-            wake()
             release_claim(pk, stores)
             n += 1
         elif st == "tailoring":  # score/tailor was killed mid-run → back to found
@@ -688,23 +518,38 @@ def _recover_orphans(stores) -> None:  # noqa: ANN001
         log.info("recovered %d orphaned 'tailoring' job(s) → reset to found", t)
 
 
-def _heartbeat_loop(stop_event: threading.Event | None = None) -> None:
+def _heartbeat_loop(stop_event: threading.Event | None = None, stores=None) -> None:
     """Publish which worker loops are ALIVE, so a process without them can't
     masquerade as a healthy pipeline (`python -m server` serves the board and
     answers /stats while discovering, tailoring and applying exactly nothing).
 
-    Runs in its OWN thread and only inspects thread liveness — never work
-    progress — so a worker legitimately busy for ten minutes inside one browser
-    apply still reads as alive."""
+    Runs even when discovery is off or evaluation is paused. Retain the
+    read-only reconnect check and explicit application lease recovery here,
+    without dispatching any application."""
     stop_event = stop_event or threading.Event()
     from core import flags
 
-    names = {"discovery", "evaluate", "apply"}
+    from core.apply_queue import ApplyQueue
+
+    names = {"discovery", "evaluate"}
+    last_release_check = float("-inf")
+    q = ApplyQueue(stores.tracking.r) if stores is not None else None
     while not stop_event.is_set():
         try:
             flags.beat_workers(sorted({t.name for t in threading.enumerate()} & names))
         except Exception:
             log.debug("heartbeat failed", exc_info=True)
+        try:
+            if flags.paused():
+                now = time.monotonic()
+                if now - last_release_check >= _RELEASE_CHECK_SECONDS:
+                    last_release_check = now
+                    _release_auto_pause_if_connected()
+            elif q is not None:
+                # Explicit Apply Now / Process still hold company leases.
+                _reclaim_orphans(stores, q)
+        except Exception:
+            log.debug("shared application recovery check failed", exc_info=True)
         time.sleep(10)
 
 
@@ -922,9 +767,15 @@ def _main_owned() -> None:
 
     stop_event = threading.Event()
     _recover_orphans(stores)  # never leave a killed apply stuck at 'submitting'
+    from core.apply_queue import ApplyQueue, fold_flat_queue
+
+    q = ApplyQueue(stores.tracking.r)
+    if (freed := q.reset_leases()):
+        log.info("released %d stale company lease(s) from a previous run", freed)
+    fold_flat_queue(stores, q)
     discovery_on = os.environ.get("APPLIEDIN_DISCOVERY", "on").lower() not in (
         "off", "0", "false", "no")
-    log.info("daemon up: evaluate + apply workers + web%s (poll every %ds)",
+    log.info("daemon up: evaluate worker + web%s (poll every %ds)",
              f" + discovery (every {DISCOVER_INTERVAL}s)" if discovery_on else " — DISCOVERY OFF",
              POLL_INTERVAL)
     workers = []
@@ -933,9 +784,7 @@ def _main_owned() -> None:
                                         daemon=True, name="discovery"))
     workers.append(threading.Thread(target=_worker_loop, args=(stop_event,),
                                     daemon=True, name="evaluate"))
-    workers.append(threading.Thread(target=_apply_loop, args=(stop_event,),
-                                    daemon=True, name="apply"))
-    workers.append(threading.Thread(target=_heartbeat_loop, args=(stop_event,),
+    workers.append(threading.Thread(target=_heartbeat_loop, args=(stop_event, stores),
                                     daemon=True, name="heartbeat"))
     for worker in workers:
         worker.start()

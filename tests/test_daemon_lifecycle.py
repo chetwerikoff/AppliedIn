@@ -1,4 +1,5 @@
 """Daemon-PID shutdown regressions use only faked signals, clock and server."""
+import json
 import signal
 import subprocess
 import threading
@@ -309,29 +310,84 @@ def test_cloud_mode_does_not_acquire_a_local_daemon_lock(tmp_path, monkeypatch):
     assert not (tmp_path / "synthetic").exists()
 
 
-def test_main_owned_compacts_seen_before_starting_workers(monkeypatch):
-    from types import SimpleNamespace
+@pytest.mark.parametrize("discovery_on", [False, True])
+def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatch, discovery_on):
+    import fakeredis
+    from core import flags
+    from core.apply_queue import ApplyQueue
+    from core.models import JobRecord, Status
+    from core.storage.local import RedisQueue, RedisTracking
+    from tools import submit_hold
+
+    redis = fakeredis.FakeRedis(decode_responses=True)
+    tracking = RedisTracking(redis)
+    queue = RedisQueue(redis)
+    q = ApplyQueue(redis)
+    stores = SimpleNamespace(tracking=tracking, queue=queue, apply_queue="synthetic")
+    monkeypatch.setattr(flags, "_redis", lambda: redis)
+    flags.beat_workers(["evaluate", "apply"])
+    for ident, status in [("pending", Status.TAILORED), ("flat", Status.TAILORED),
+                          ("held", Status.SUBMITTING), ("tailoring", Status.TAILORING),
+                          ("deferred", Status.FOUND)]:
+        job = JobRecord(company="example-co", job_id=ident, title="Synthetic role",
+                        jd_url="https://example.invalid/" + ident,
+                        jd_text=f"Synthetic job description for {ident}.")
+        assert tracking.put_new(job, status=status)
+    tracking.set_status("example-co#flat", Status.TAILORED, apply_requested_at="synthetic")
+    tracking.set_status("example-co#deferred", Status.FOUND,
+                        scorer_retry_at="2099-01-01T00:00:00+00:00")
+    submit_hold.mark("example-co#held", tracking=tracking)
+    q.put("example-co#pending", "example-co")
+    queue.enqueue(stores.apply_queue, {"pk": "example-co#flat"})
+    redis.sadd("applyq:inflight", "example-co")
+    redis.sadd("applyq:inflight:pks", "example-co#held")
+    assert q.start_flush("example-co")
+    created, started, order = [], [], []
     from tools import seen
-
-    order = []
-    monkeypatch.setattr(daemon, "make_stores",
-                        lambda: SimpleNamespace(queue=SimpleNamespace(drain=lambda: None)))
     monkeypatch.setattr(seen, "compact", lambda: order.append("compact"))
-    monkeypatch.setattr(daemon, "_recover_orphans", lambda *_: None)
-    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "on")
 
-    class Thread:
-        def __init__(self, *, name, **kwargs):
-            self.name = name
+    class FakeThread:
+        def __init__(self, *, target, args, daemon, name):
+            created.append(name)
+            self.name, self.target, self.args = name, target, args
 
         def start(self):
-            assert order[0] == "compact"
+            assert order and order[0] == "compact"
+            started.append(self.name)
             order.append(self.name)
 
-    monkeypatch.setattr(daemon.threading, "Thread", Thread)
+    captured = []
+    monkeypatch.setattr(daemon.threading, "Thread", FakeThread)
+    monkeypatch.setattr(daemon, "make_stores", lambda: stores)
+    monkeypatch.setattr("core.config.get_settings", lambda: SimpleNamespace(
+        mode="local", agent_model=lambda agent: "gemini/test"))
     for name in ("_start_imap_poller", "_start_funding_poller",
-                 "_start_outreach_followups", "_start_outreach_pixel", "_serve_http"):
+                 "_start_outreach_followups", "_start_outreach_pixel"):
         monkeypatch.setattr(daemon, name, lambda *args: None)
-    monkeypatch.setattr("core.config.get_settings", lambda: SimpleNamespace())
+    monkeypatch.setattr(daemon, "_serve_http",
+                        lambda port, stop, workers: captured.extend(workers))
+    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "on" if discovery_on else "off")
     daemon._main_owned()
-    assert order == ["compact", "discovery", "evaluate", "apply", "heartbeat"]
+    expected = {"evaluate", "heartbeat"} | ({"discovery"} if discovery_on else set())
+    assert set(created) == set(started) == expected
+    assert order == ["compact", *started]
+    assert len(created) == len(expected)
+    assert not q.in_flight() and not q.flushing() and not q.depth()["running"]
+    assert {item["pk"] for item in q.pending()} == {
+        "example-co#pending", "example-co#flat"}
+    # The reporting projection omits dispatch metadata; inspect the persisted items.
+    stored = {item["pk"]: item for item in map(
+        json.loads, redis.lrange("applyq:co:example-co", 0, -1))}
+    assert stored["example-co#flat"]["requested"] is True
+    assert stored["example-co#pending"]["requested"] is False
+    assert tracking.get("example-co#held")["gate_reason"] == "submit_uncertain"
+    assert tracking.get("example-co#tailoring")["status"] == "found"
+    from agent.run import _reader_eligible
+    assert not _reader_eligible(tracking.get("example-co#deferred"))
+
+    heartbeat = next(t for t in captured if t.name == "heartbeat")
+    monkeypatch.setattr(daemon.threading, "enumerate", lambda: captured)
+    monkeypatch.setattr(daemon.time, "sleep", lambda seconds: heartbeat.args[0].set())
+    heartbeat.target(*heartbeat.args)
+    assert flags.workers_down() == []
+    assert set(flags.worker_heartbeat()["workers"]) == expected - {"heartbeat"}

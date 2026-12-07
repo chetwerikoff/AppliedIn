@@ -44,7 +44,6 @@ import json
 import time
 from typing import Any
 
-from .apply_wake import wake
 from .logging import get_logger
 
 log = get_logger(__name__)
@@ -157,7 +156,6 @@ class ApplyQueue:
                 "requested": bool(requested)}
         self.r.sadd(f"{_KEY}:companies", co)
         self.r.rpush(f"{_KEY}:co:{co}", json.dumps(item))
-        wake()                    # the idle apply loop looks again at once (#439)
         return True
 
     def retry(self, item: dict, reason: str) -> bool:
@@ -297,7 +295,6 @@ class ApplyQueue:
         a crash would block that employer until the process restarted."""
         self.r.srem(_BUSY, _norm(item.get("company", "")))
         self.r.srem(_BUSY_PKS, item.get("pk", ""))
-        wake()              # a waiting job of that company may start now (#439)
 
     # --- manual flush ------------------------------------------------------
     # Draining a company by hand runs its jobs back to back, which for four
@@ -569,3 +566,23 @@ def is_retryable(result: dict) -> tuple[bool, str]:
     if outcome in ("failed", "unknown", "error"):
         return True, reason or outcome
     return False, outcome or "done"
+
+
+def fold_flat_queue(stores, q: ApplyQueue) -> None:
+    """Expose retained flat ingress to explicit company drains, never dispatch it."""
+    if not hasattr(getattr(stores, "queue", None), "drain"):
+        return  # Only the local flat queue has this compatibility path.
+    items = stores.queue.drain(stores.apply_queue)
+    for index, item in enumerate(items):
+        try:
+            pk = item.get("pk")
+            if pk:
+                row = stores.tracking.get(pk) or {}
+                q.put(pk, row.get("company", ""),
+                      requested=bool(row.get("apply_requested_at")))
+        except Exception:
+            # The grouped queue deduplicates pending PKs. Preserve the unprocessed
+            # suffix if a fold fails rather than silently dropping approved work.
+            for pending in items[index:]:
+                stores.queue.enqueue(stores.apply_queue, pending)
+            raise

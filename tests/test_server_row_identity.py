@@ -1237,3 +1237,33 @@ def test_short_link_matching_two_different_rows_is_ambiguous(env, monkeypatch):
     assert env.tracking.put_new(short_row) and env.tracking.put_new(resolved_row)
     assert _apply(env, short).json() == {"ok": False, "error": "ambiguous_posting_identity"}
     assert len(env.tracking.rows) == 2
+
+
+@pytest.mark.parametrize("outcome,success", [
+    ({"result": "prepared"}, True),
+    ({"result": "gated", "question": "Ready to apply? Review the résumé first."}, True),
+    ({"result": "queued_apply"}, True),
+    ({"result": "gated", "question": "Unknown field?"}, False),
+    ({"result": "deferred"}, False),
+    ({"result": "conflict"}, False),
+    ({"result": "error"}, False),
+    ({"result": "failed"}, False),
+    ({"result": "skipped"}, False),
+    ({"result": "already_done"}, False),
+    (None, False),
+    (RuntimeError("synthetic failure"), False),
+])
+def test_tailor_text_background_success_is_result_aware(env, monkeypatch, outcome, success):
+    events = []
+
+    def run(pk, stores):
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(sys.modules["agent.run"], "run_job", run)
+    monkeypatch.setattr(sys.modules["core.events"], "emit",
+                        lambda kind, **kwargs: events.append((kind, kwargs)))
+    reply = env.client.post("/actions/tailor-text", json={"text": JD_TEXT})
+    assert reply.json()["ok"] is True
+    assert [kind for kind, _ in events if kind == "applied"] == (["applied"] if success else [])

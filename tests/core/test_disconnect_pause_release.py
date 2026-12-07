@@ -179,17 +179,6 @@ def test_manual_pause_over_an_auto_pause_drops_the_marker_and_keeps_the_reason(f
     assert _hash(fake)["paused"] == "yes"
 
 
-def test_a_requeued_requested_job_stays_held_after_manual_pause_over_auto(fake):
-    _auto_pause(fake)
-    flags.set_manual_pause(True)
-
-    class Queue:
-        def next(self, **kwargs):
-            raise AssertionError("a held pause must not consult the queue")
-
-    assert daemon.paused_dispatchable(Queue(), flags.get_flag("paused_reason")) is None
-
-
 def test_manual_unpause_clears_marker_and_reason(fake):
     _auto_pause(fake)
     flags.set_manual_pause(False)
@@ -272,84 +261,58 @@ def test_leftover_marker_beside_the_same_reason_needs_the_operator_cleanup(fake,
     assert _hash(fake) == {"paused": "yes", "paused_reason": REASON}
 
 
-# --- AC4: release cadence is bounded ------------------------------------------------
-
-class _StopLoop(Exception):
-    pass
+# The heartbeat survives both a global pause and disabled discovery.
 
 
-def test_release_check_runs_at_most_once_per_window(monkeypatch):
-    clock = {"t": 1000.0}
-    ticks = {"n": 0}
-    calls = []
+def test_heartbeat_releases_only_at_bounded_window(fake, witness, monkeypatch):
+    import threading
+
+    _auto_pause(fake)
+    witness.status = "extension_missing"
+    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "off")
+    stop = threading.Event()
+    clock = [1000.0]
+    checked = []
+    probe = daemon._release_auto_pause_if_connected
+
+    def check():
+        checked.append(clock[0])
+        return probe()
 
     def sleep(seconds):
-        ticks["n"] += 1
-        if ticks["n"] >= 25:
-            raise _StopLoop
-        clock["t"] += seconds
-
-    monkeypatch.setattr(daemon, "time", SimpleNamespace(monotonic=lambda: clock["t"], sleep=sleep))
-    # The paused loop now waits on a wake event instead of sleeping. Model a wake
-    # every POLL_INTERVAL so the cadence bound below is still what is under test.
-    monkeypatch.setattr(daemon, "_idle_wait", lambda stop, seconds: sleep(daemon.POLL_INTERVAL))
-    monkeypatch.setattr(flags, "get_flag", lambda name, default="": default)
-
-    class FakeQueue:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def reset_leases(self):
-            return 0
-
-    monkeypatch.setattr("core.apply_queue.ApplyQueue", FakeQueue)
-    monkeypatch.setattr(daemon, "make_stores", lambda: SimpleNamespace(
-        tracking=SimpleNamespace(r=None), queue=SimpleNamespace(drain=lambda q: []),
-        apply_queue=None))
-    monkeypatch.setattr(flags, "paused", lambda: True)
-    monkeypatch.setattr(flags, "apply_concurrency", lambda: 0)
-    monkeypatch.setattr(daemon, "_release_auto_pause_if_connected",
-                        lambda: calls.append(clock["t"]) or False)
-
-    with pytest.raises(_StopLoop):
-        daemon._apply_loop()
-
-    assert len(calls) == 5
-    assert all(b - a >= daemon._RELEASE_CHECK_SECONDS for a, b in zip(calls, calls[1:]))
-
-
-def test_auto_pause_idle_wait_is_the_release_window_not_the_idle_interval(monkeypatch):
-    """A system pause must still be released within the release window, and any
-    other pause waits the long idle interval (#439)."""
-    waits = []
-
-    class FakeQueue:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def reset_leases(self):
-            return 0
-
-    def _wait(stop, seconds):
-        waits.append(seconds)
-        if len(waits) >= 2:
+        clock[0] += seconds
+        if clock[0] == 1010.0:
+            witness.status = "connected"
+        if clock[0] < 1030.0:
+            assert flags.paused()
+        if clock[0] >= 1040.0:
             stop.set()
 
-    monkeypatch.setattr("core.apply_queue.ApplyQueue", FakeQueue)
-    monkeypatch.setattr(daemon, "make_stores", lambda: SimpleNamespace(
-        tracking=SimpleNamespace(r=None), queue=SimpleNamespace(drain=lambda q: []),
-        apply_queue=None))
-    monkeypatch.setattr(flags, "paused", lambda: True)
-    monkeypatch.setattr(flags, "apply_concurrency", lambda: 1)
-    monkeypatch.setattr(flags, "get_flag", lambda name, default="":
-                        flags.AUTO_PAUSE_MARKER if name == "paused_auto" else default)
-    monkeypatch.setattr(daemon, "_release_auto_pause_if_connected", lambda: False)
-    monkeypatch.setattr(daemon, "paused_dispatchable", lambda q, reason: None)
-    monkeypatch.setattr(daemon, "_idle_wait", _wait)
-    daemon._apply_loop()
-    assert waits[0] == daemon._RELEASE_CHECK_SECONDS
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(daemon, "_release_auto_pause_if_connected", check)
+    daemon._heartbeat_loop(stop)
+    assert checked == [1000.0, 1030.0]
+    assert witness.calls == 2 and not flags.paused()
 
-    waits.clear()
-    monkeypatch.setattr(flags, "get_flag", lambda name, default="": default)
-    daemon._apply_loop()
-    assert waits[0] == daemon.APPLY_IDLE_INTERVAL
+    # Due preparation is again allowed, without an apply dispatcher.
+    evaluated = []
+    stop.clear()
+    monkeypatch.setattr(daemon, "make_stores", lambda: SimpleNamespace(
+        queue=SimpleNamespace(drain=lambda name: []), tailor_queue="synthetic"))
+    monkeypatch.setattr(daemon, "_sweep_found", lambda stores: evaluated.append(True))
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(sleep=lambda seconds: stop.set()))
+    daemon._worker_loop(stop)
+    assert evaluated == [True]
+
+
+def test_heartbeat_does_not_release_manual_pause(fake, witness, monkeypatch):
+    import threading
+
+    flags.set_manual_pause(True)
+    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "off")
+    stop = threading.Event()
+    monkeypatch.setattr(daemon, "time", SimpleNamespace(
+        monotonic=lambda: 1000.0, sleep=lambda seconds: stop.set()))
+    daemon._heartbeat_loop(stop)
+    assert flags.paused() and witness.calls == 0

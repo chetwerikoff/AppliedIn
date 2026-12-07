@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 from google.adk.agents import BaseAgent
-from google.adk.models.base_llm import BaseLlm
 from google.adk.models.llm_response import LlmResponse
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -43,11 +42,11 @@ def _response(text, *, partial=False):
                        partial=partial)
 
 
-class _OfflineModel(BaseLlm):
+class _OfflineModel(G._PreparationModel):
     scripted: list[object] = Field(default_factory=list, exclude=True)
     requests: list[object] = Field(default_factory=list, exclude=True)
 
-    async def generate_content_async(self, llm_request, stream=False):
+    async def _provider_responses(self, llm_request, stream=False):
         self.requests.append(deepcopy(llm_request))
         if not self.scripted:
             raise AssertionError("scorer exceeded its generation budget")
@@ -227,7 +226,7 @@ def test_skip_before_scorer_error_preserves_intent_and_releases_claim(
         raise failure
 
     monkeypatch.setattr(R, "_drive_preparation", fail)
-    if isinstance(failure, G.ScorerInvalidOutput):
+    if isinstance(failure, (G.ScorerInvalidOutput, G.ScorerModelError)):
         assert _run(h)["result"] == "conflict"
     else:
         with pytest.raises(type(failure)):
@@ -344,7 +343,8 @@ def test_event_rejections_log_one_safe_token_per_attempt(monkeypatch, caplog, ki
 
     async def events(self, ctx):
         if kind == "model_error":
-            raise RuntimeError("private fake model text")
+            yield Event(author="scorer", error_code="SERVICE_UNAVAILABLE",
+                        error_message="private fake model text")
         if kind == "state_mismatch":
             yield Event(author="scorer", content=types.Content(role="model", parts=[
                 types.Part(text='{"score":8,"reasoning":"private fake model text"}')]),
@@ -367,15 +367,15 @@ def test_event_rejections_log_one_safe_token_per_attempt(monkeypatch, caplog, ki
 
 @pytest.mark.parametrize("failure", [TimeoutError("synthetic timeout"),
                                    RuntimeError("synthetic transport error")])
-def test_model_timeout_or_exception_exits_error_and_releases_claim(harness, monkeypatch, failure):
+def test_model_timeout_or_exception_defers_and_releases_claim(harness, monkeypatch, failure):
     h = harness
     released = []
     monkeypatch.setattr(R, "_release", lambda *args: released.append(True))
     h.fake.scripted = [failure]
-    with pytest.raises(G.ScorerModelError):
-        _run(h)
-    assert h.stores.tracking.row["status"] == "error"
+    assert _run(h)["result"] == "deferred"
+    assert h.stores.tracking.row["status"] == "found"
     assert h.stores.tracking.row["match_score"] is None
+    assert h.stores.tracking.row["jd_read_attempts"] == 0
     assert released == [True]
 
 
@@ -476,15 +476,14 @@ def test_schema_valid_refusal_remains_error_without_reask(harness):
     RuntimeError("synthetic provider unavailable"),
     LlmResponse(error_code="SERVICE_UNAVAILABLE", error_message="synthetic provider fault"),
 ])
-def test_provider_failures_are_real_errors_even_for_manual_reopen(harness, failure):
+def test_provider_failures_defer_even_for_manual_reopen(harness, failure):
     h = harness
     h.fake.scripted = [failure]
-    with pytest.raises(G.ScorerModelError):
-        _run(h)
+    assert _run(h)["result"] == "deferred"
     assert len(h.fake.requests) == 1
-    assert h.stores.tracking.row["status"] == Status.ERROR.value
+    assert h.stores.tracking.row["status"] == Status.FOUND.value
     assert h.stores.tracking.row["match_score"] is None
-    assert "Scorer model/request failed" in h.stores.tracking.row["error"]
+    assert h.stores.tracking.row["resume_s3_key"] == ""
     assert h.next.observed == []
     assert h.saved == []
 
@@ -824,3 +823,75 @@ def test_deferred_normal_attempt_does_not_invent_review_only(harness):
     h.fake.scripted = [_response("not-json"), _response("still not json")]
     assert _run(h)["result"] == "deferred"
     assert not h.stores.tracking.row.get("jd_read_prepare_only")
+
+
+def _http_failure(code):
+    import httpx
+
+    request = httpx.Request("POST", "https://example.invalid/model")
+    return httpx.HTTPStatusError("synthetic model fault", request=request,
+                                 response=httpx.Response(code, request=request))
+
+
+def test_two_http_404_deferrals_then_valid_score_without_spending_tries(harness, monkeypatch):
+    h = harness
+    clock = [NOW]
+    monkeypatch.setattr(R, "_utc_now", lambda: clock[0])
+    h.stores.tracking.row.update(attempts=0, jd_read_attempts=0)
+    h.fake.scripted = [_http_failure(404), _http_failure(404),
+                       _response('{"score":8,"reasoning":"fit"}')]
+    for count in (1, 2):
+        result = _run(h)
+        row = h.stores.tracking.row
+        assert result["result"] == "deferred"
+        assert row["status"] == "found" and row["attempts"] == row["jd_read_attempts"] == 0
+        assert row["match_score"] is None and not row.get("resume_s3_key")
+        assert h.saved == [] and h.next.observed == []
+        deadline = datetime.fromisoformat(row["scorer_retry_at"])
+        assert deadline > clock[0]
+        assert _run(h)["result"] == "already_done"
+        assert len(h.fake.requests) == count
+        clock[0] = deadline
+    _run(h)
+    assert h.next.observed == [8] and len(h.fake.requests) == 3
+    assert h.stores.tracking.row["match_score"] == 8
+    assert h.stores.tracking.row["attempts"] == h.stores.tracking.row["jd_read_attempts"] == 0
+
+
+@pytest.mark.parametrize("code", [401, 429, 500, 503])
+def test_http_failure_classification(harness, code):
+    harness.fake.scripted = [_http_failure(code)]
+    assert _run(harness)["result"] == "deferred"
+    assert harness.stores.tracking.row["jd_read_attempts"] == 0
+    assert not harness.saved and not harness.next.observed
+
+
+def test_tailor_provider_failure_uses_post_score_witness(harness, monkeypatch):
+    from google.adk.agents import LlmAgent
+
+    h = harness
+    graph = G.review_agent if h.prep else G.root_agent
+    tailor_model = _OfflineModel(model="offline-tailor", scripted=[_http_failure(503)])
+    stage = LlmAgent(name="tailor", model=tailor_model, instruction="Synthetic tailoring.")
+    stage.parent_agent = graph
+    monkeypatch.setattr(graph, "sub_agents", [graph.sub_agents[0], stage])
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    h.stores.tracking.row.update(attempts=0, jd_read_attempts=0)
+    result = _run(h)
+    assert result["result"] == "deferred" and len(tailor_model.requests) == 1
+    row = h.stores.tracking.row
+    assert row["status"] == "found" and row["match_score"] is None
+    assert row["attempts"] == row["jd_read_attempts"] == 0
+    assert not row.get("resume_s3_key") and not h.saved
+
+
+def test_local_scorer_fault_is_not_model_deferral(harness, monkeypatch):
+    def local_fault(*args):
+        raise RuntimeError("synthetic local fault")
+
+    monkeypatch.setattr(G, "_effective_scorer_score", local_fault)
+    harness.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    with pytest.raises(RuntimeError, match="synthetic local fault"):
+        _run(harness)
+    assert harness.stores.tracking.row["status"] == "error"
+    assert not harness.stores.tracking.row.get("scorer_retry_at")

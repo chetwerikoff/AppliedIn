@@ -863,6 +863,9 @@ async def _run_job_async(pk: str, row: dict, stores: Any, *,
         return {"result": "deferred", "pk": pk, "reason": "scorer_invalid_output",
                 "detail": detail}
 
+    if result.get("result") == "deferred":
+        return result  # No output from a failed model invocation is current evidence.
+
     # The writer gets the current validated score, never the pre-run row's
     # historical score (which could describe a different evaluation).
     current = stores.tracking.get(pk) or {}
@@ -3369,6 +3372,28 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
         from .graph import ScorerInvalidOutput, ScorerModelError
 
         current = _PDF_INVOCATION.get()["row"]
+        if observed is not None and isinstance(exc, ScorerModelError):
+            from core.events import emit
+
+            check = _reader_check(pk, current, stores)
+            if check:
+                return check
+            retry_at = _utc_now() + _SCORER_RETRY_DELAY
+            # A critic may fail after the tool has saved a draft. Neither the
+            # partially prepared PDF nor its score is current approval evidence.
+            committed, _ = _reader_patch(pk, current, stores, {
+                "status": Status.FOUND, "scorer_retry_at": retry_at.isoformat(),
+                "match_score": None, "resume_s3_key": "", "resume_tex_key": "",
+                "gate_reason": "", "gate_pending": {}, "gate_call_id": "",
+                "gate_source": "", "rescore_requested": True,
+                **({"jd_read_prepare_only": True} if prepare_only else {}),
+            })
+            if not committed:
+                return {"result": "conflict", "pk": pk, "reason": "jd_reader_state_changed"}
+            detail = "Preparation model unavailable; retry deferred until " + retry_at.isoformat()
+            emit("response", pk=pk, detail=detail, url=current.get("jd_url"))
+            return {"result": "deferred", "pk": pk, "reason": "scorer_model_error",
+                    "detail": detail}
         if (observed is not None and not isinstance(exc, ScorerInvalidOutput)
                 and current.get("status") == "tailoring"):
             # Tool/PDF commits advance the witness. Use this invocation's latest

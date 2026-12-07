@@ -35,7 +35,7 @@ def test_no_heartbeat_means_the_daemon_is_down():
 
 
 def test_live_workers_are_not_reported_down():
-    flags.beat_workers(["discovery", "evaluate", "apply"])
+    flags.beat_workers(["discovery", "evaluate"])
     assert flags.workers_down() == []
 
 
@@ -46,8 +46,8 @@ def test_missing_evaluate_worker_is_reported():
 
 
 def test_discovery_off_is_not_an_error():
-    """Discovery is opt-out (APPLIEDIN_DISCOVERY=off); evaluate+apply are not."""
-    flags.beat_workers(["evaluate", "apply"])
+    """Discovery is opt-out (APPLIEDIN_DISCOVERY=off); evaluate is not."""
+    flags.beat_workers(["evaluate"])
     assert flags.workers_down() == []
 
 
@@ -87,3 +87,10 @@ def test_orphan_recovery_frees_the_job_claim():
     assert _claim("acme#1", stores) is False         # ...and is killed; claim persists
     release_claim("acme#1", stores)                  # recovery frees it
     assert _claim("acme#1", stores) is True          # the retry can now run
+
+
+def test_legacy_apply_name_is_ignored():
+    flags.beat_workers(["evaluate", "apply"])
+    assert flags.workers_down() == []
+    flags.beat_workers(["apply"])
+    assert flags.workers_down() == ["evaluate"]

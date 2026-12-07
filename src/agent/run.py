@@ -26,7 +26,8 @@ from core.logging import get_logger
 from core.models import Status
 from core.stores import make_stores
 from tools import submit_hold
-from tools.jd import _unreadable
+from tools.jd import (_unreadable, named_posting_read_failure,
+                      persisted_named_posting_read_failure)
 
 from .graph import root_agent
 
@@ -252,14 +253,18 @@ def _reader_witness(row: dict) -> dict:
     return {field: row[field] for field in _READER_FIELDS if field in row}
 
 
-def _reader_eligible(row: dict, *, now: datetime | None = None) -> bool:
+def _reader_eligible(row: dict, *, now: datetime | None = None,
+                     automatic: bool = True) -> bool:
     """Persisted FOUND admission; used independently at every entrypoint."""
     if row.get("status") != "found":
         return False
     try:
         if int(row.get("jd_read_attempts") or 0) < 0:
             return False
-        # Three is a saturated display/retry counter, never a terminal budget.
+        # Only the named row-local failures have an automatic exhaustion ceiling.
+        if (automatic and int(row.get("jd_read_attempts") or 0) >= 3
+                and persisted_named_posting_read_failure(row.get("jd_read_error"))):
+            return False
         if _scorer_retry_pending(row, now):
             return False
         deadline = row.get("jd_read_retry_at")
@@ -585,28 +590,35 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
 def _defer_posting_read(pk: str, row: dict, stores: Any, reason: str) -> dict:
     """Durably defer only the admitted reader generation, never a submission.
 
-    Saturate the counter without making it an eligibility ceiling. The original
-    URL, guard, application authority and stored content remain unchanged.
+    Named page-local failures exhaust the shared persisted count at three;
+    unrelated transient failures keep the original saturated backoff behavior.
+    The original URL, guard, application authority and content remain unchanged.
     """
     try:
         check = _reader_check(pk, row, stores)
         if check:
             return check
         attempts = min(3, max(0, int(row.get("jd_read_attempts") or 0)) + 1)
+        exhausted = attempts >= 3 and named_posting_read_failure(reason)
         cutoff = _utc_now() + timedelta(seconds=60 if attempts == 1 else 300)
         cutoff_text = cutoff.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        next_step = ("automatic reader budget exhausted; use explicit Retry"
+                     if exhausted else f"next eligible not before {cutoff_text}")
         detail = (f"Posting reader unavailable: {reason}. Attempt {attempts}; "
-                  f"next eligible not before {cutoff_text}. "
-                  "No application was prepared or sent by this read.")
-        legacy = row.get("fail_kind") in {"no_jd", "jd_reader_exhausted"}
+                  f"{next_step}. No application was prepared or sent by this read.")
+        legacy = row.get("fail_kind") in {
+            "no_jd", "jd_reader_exhausted", "posting_reader_unavailable"}
         committed, _ = _reader_patch(pk, row, stores, {
-            "status": Status.FOUND, "jd_read_attempts": attempts,
-            "jd_read_retry_at": cutoff.isoformat(), "jd_read_error": detail,
+            "status": Status.ERROR if exhausted else Status.FOUND,
+            "jd_read_attempts": attempts,
+            "jd_read_retry_at": None if exhausted else cutoff.isoformat(),
+            "jd_read_error": detail,
             # A legacy terminal read marker is not permanent-removal proof.
             # Retain its historical evidence until a verified new read succeeds.
-            "fail_kind": row.get("fail_kind") if legacy else "",
+            "fail_kind": ("posting_reader_unavailable" if exhausted else
+                          row.get("fail_kind") if legacy else ""),
             "fail_reason": row.get("fail_reason", "") if legacy else "",
-            "error": row.get("error", "") if legacy else "",
+            "error": detail if exhausted else row.get("error", "") if legacy else "",
         })
     except Exception as exc:
         return _reader_storage_error(pk, stores, row, exc)
@@ -614,9 +626,10 @@ def _defer_posting_read(pk: str, row: dict, stores: Any, reason: str) -> dict:
         return {"result": "conflict", "pk": pk, "reason": "jd_reader_state_changed"}
     from core.events import emit
 
-    emit("response", pk=pk, detail=detail, url=row.get("jd_url"))
-    log.warning("posting read deferred for pk=%s: %s", pk, detail)
-    return {"result": "deferred", "pk": pk, "reason": "jd_reader_unavailable",
+    emit("error" if exhausted else "response", pk=pk, detail=detail, url=row.get("jd_url"))
+    log.warning("posting read settled for pk=%s: %s", pk, detail)
+    return {"result": "error" if exhausted else "deferred", "pk": pk,
+            "reason": "posting_reader_unavailable" if exhausted else "jd_reader_unavailable",
             "detail": detail}
 
 
@@ -758,7 +771,8 @@ async def _run_job_async(pk: str, row: dict, stores: Any, *,
             # Legacy reader failure markers clear only after this fresh,
             # guarded, readable read has committed its new source metadata.
             **({"fail_kind": "", "fail_reason": "", "error": ""}
-               if row.get("fail_kind") in {"no_jd", "jd_reader_exhausted"} else {}),
+               if row.get("fail_kind") in {
+                   "no_jd", "jd_reader_exhausted", "posting_reader_unavailable"} else {}),
             "scorer_retry_at": None,
             # The refusal itself is settled only once the new generation is bound.
             **(_REFUSAL_MARKER_CLEARED if guard_recovery is not None else {}),
@@ -975,8 +989,9 @@ async def _jd_meta(row: dict, *, yielding: bool = True,
     try:
         remote = await asyncio.to_thread(
             _jd.fetch_jd_meta, url, "jd_sweep" if yielding else "jd")
-    except _jd.PostingReadUnavailable:
-        if historical or retry_read or _unreadable(local["text"]):
+    except _jd.PostingReadUnavailable as exc:
+        if (_jd.named_posting_read_failure(str(exc)) or historical or retry_read
+                or _unreadable(local["text"])):
             raise
         return local
     if not isinstance(remote, dict):
@@ -1210,10 +1225,12 @@ def prefetch_browser_jds(rows: list[dict], stores: Any) -> int:
 
     browser = _browser_companies()
     need = []
+    seen = set()
     for supplied in rows:
         pk = supplied.get("pk")
-        if not pk:
+        if not pk or pk in seen:
             continue
+        seen.add(pk)
         try:
             row = stores.tracking.get(pk)
             if not row or not _reader_eligible(row) or not row.get("jd_url"):
@@ -1234,72 +1251,106 @@ def prefetch_browser_jds(rows: list[dict], stores: Any) -> int:
             need.append((row, effective))
         except Exception:
             log.exception("JD prefetch reader/tracking storage failed during selection for %s", pk)
-    if not need:
-        return 0
-    log.info("reading %d browser-only posting(s) before the sweep", len(need))
-    try:
-        got, gone = _jd.read_postings([url for _, url in need], with_gone=True,
-                                      with_meta=True)
-    except _jd.PostingReadUnavailable as exc:
-        log.warning("browser prefetch deferred: %s", exc)
-        return 0
     filled = closed = 0
-    for observed, url in need:
-        pk = observed["pk"]
-        if url not in gone and not got.get(url):
-            continue
-        if _historical_relative(observed):
-            # Batch got/gone is keyed by the calculated URL, not independently
-            # verified original same-job HTML. Neither result may write this row.
-            continue
+    for i in range(0, len(need), 6):
+        admitted = []
+        claimed = []
         try:
-            check = _reader_check(pk, observed, stores)
-            if check:
+            # Bound claim lifetime to a single browser chunk, and admit before
+            # I/O even on a tracking backend where the Redis claim is a no-op.
+            for observed, url in need[i:i + 6]:
+                pk = observed["pk"]
+                try:
+                    if not _claim(pk, stores):
+                        continue
+                    claimed.append(pk)
+                    if _reader_check(pk, observed, stores):
+                        continue
+                    ok, row = _reader_patch(pk, observed, stores,
+                                            {"status": Status.TAILORING})
+                    if ok:
+                        admitted.append((row, url))
+                except Exception as exc:
+                    _reader_storage_error(pk, stores, observed, exc)
+            if not admitted:
                 continue
-            guarded = observed.get("posting_guard") or {}
-            protected_read = bool(
-                observed.get("jd_read_attempts") or observed.get("jd_read_retry_at")
-                or (isinstance(guarded, dict)
-                    and guarded.get("source_verified") is True))
-            if url in gone:
-                # A browser-only "gone" also lacks independent source HTML.
-                # Never close a previously verified or deferred row from it.
-                if protected_read:
-                    continue
-                patch = {"status": Status.JOB_GONE,
-                         "fail_reason": "The posting has been removed."}
-            else:
-                from tools import posting_guard as pg
-
-                result = got[url]
-                meta = (result if isinstance(result, dict) else
-                        pg.analyze(str(result), source_required=True,
-                                   strip_trailing=True))
-                # The browser's URL-keyed prose is not independent original
-                # source HTML. It cannot clear backoff or inherit prior proof.
-                if (protected_read
-                        and not _jd.matched_source_witness(observed, meta)):
-                    continue
-                updated = _commit_posting_meta(pk, observed, meta, stores)
-                if updated is None:
-                    continue
-                observed = updated
-                patch = {"jd_read_attempts": 0,
-                         "jd_read_retry_at": None, "jd_read_error": ""}
-            committed, _ = _reader_patch(pk, observed, stores, patch)
-        except Exception as exc:
-            # Do not let the caller's unconditional generic ERROR catch turn a
-            # late storage fault into an overwrite of a human terminal result.
-            _reader_storage_error(pk, stores, observed, exc)
-            continue
-        if committed:
-            if url in gone:
-                closed += 1
-            else:
-                filled += 1
+            failures = {}
+            got, gone = {}, set()
+            try:
+                got, gone = _jd.read_postings(
+                    list(dict.fromkeys(url for _, url in admitted)),
+                    with_gone=True, with_meta=True, failures=failures)
+            except _jd.PostingReadUnavailable as exc:
+                log.warning("browser prefetch deferred: %s", exc)
+            for observed, url in admitted:
+                pk = observed["pk"]
+                try:
+                    if _reader_check(pk, observed, stores):
+                        continue
+                    if url in failures and url not in gone and not got.get(url):
+                        _defer_posting_read(pk, observed, stores, failures[url])
+                        continue
+                    success, removed = _settle_prefetched_posting(
+                        pk, observed, url, got, gone, stores)
+                    filled += int(success)
+                    closed += int(removed)
+                except Exception as exc:
+                    _reader_storage_error(pk, stores, observed, exc)
+        finally:
+            # Unattempted, missing or unverified results do not spend a budget.
+            # Release only our own admitted generation, never a newer decision.
+            for observed, _ in admitted:
+                try:
+                    if not _reader_check(observed["pk"], observed, stores):
+                        _reader_patch(observed["pk"], observed, stores,
+                                      {"status": Status.FOUND})
+                except Exception as exc:
+                    _reader_storage_error(observed["pk"], stores, observed, exc)
+            for pk in claimed:
+                _release(pk, stores)
     log.info("browser prefetch filled %d and closed %d of %d posting(s)",
              filled, closed, len(need))
     return filled
+
+
+def _settle_prefetched_posting(pk: str, observed: dict, url: str,
+                               got: dict, gone: set, stores: Any) -> tuple[bool, bool]:
+    from tools import jd as _jd
+
+    if (url not in gone and not got.get(url)) or _historical_relative(observed):
+        return False, False
+    guarded = observed.get("posting_guard") or {}
+    protected_read = bool(
+        observed.get("jd_read_attempts") or observed.get("jd_read_retry_at")
+        or (isinstance(guarded, dict)
+            and guarded.get("source_verified") is True))
+    if url in gone:
+        # A browser-only "gone" also lacks independent source HTML.
+        # Never close a previously verified or deferred row from it.
+        if protected_read:
+            return False, False
+        patch = {"status": Status.JOB_GONE,
+                 "fail_reason": "The posting has been removed."}
+    else:
+        from tools import posting_guard as pg
+
+        result = got[url]
+        meta = (result if isinstance(result, dict) else
+                pg.analyze(str(result), source_required=True,
+                           strip_trailing=True))
+        # The browser's URL-keyed prose is not independent original
+        # source HTML. It cannot clear backoff or inherit prior proof.
+        if (protected_read
+                and not _jd.matched_source_witness(observed, meta)):
+            return False, False
+        updated = _commit_posting_meta(pk, observed, meta, stores)
+        if updated is None:
+            return False, False
+        observed = updated
+        patch = {"status": Status.FOUND, "jd_read_attempts": 0,
+                 "jd_read_retry_at": None, "jd_read_error": ""}
+    committed, _ = _reader_patch(pk, observed, stores, patch)
+    return committed and url not in gone, committed and url in gone
 
 
 # Phrases that mean the employer will NOT sponsor a work visa. You require
@@ -2898,7 +2949,7 @@ def _retry_job(pk: str, stores: Any = None, *,
             "no_jd", "jd_reader_exhausted", "jd_tracking_storage_error",
             "jd_retry_session_error", "jd_url_unresolvable"))
     if jd_attention and row.get("jd_read_retry_at") and not _reader_eligible(
-            {**row, "status": "found"}):
+            {**row, "status": "found"}, automatic=False):
         return {"result": "already_done", "pk": pk, "reason": "jd_read_not_eligible"}
     claim = _claim(pk, stores)
     if claim is None:

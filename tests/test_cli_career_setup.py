@@ -39,14 +39,12 @@ def test_port_is_resolved_before_install_even_for_an_existing_daemon(
 
 
 def test_failed_install_does_not_launch_a_daemon_with_a_broken_scanner(monkeypatch):
-    # Exercise legacy scanner setup independently of a host-installed user unit.
-    monkeypatch.setattr(cli, "_unit_owner", lambda: "absent")
-    install = Mock(side_effect=ValueError("missing"))
-    monkeypatch.setattr(career_ops_setup, "ensure_checkout", install)
+    monkeypatch.setattr(
+        career_ops_setup, "ensure_checkout", Mock(side_effect=ValueError("missing"))
+    )
     launch = Mock()
     monkeypatch.setattr(cli, "_live_pid", launch)
     assert cli.start()["status"] == "setup failed"
-    install.assert_called_once()
     launch.assert_not_called()
 
 

@@ -52,8 +52,10 @@ def test_append_preserves_snapshot_and_first_seen(ledger, legacy):
     assert json.loads(p.read_text()) == compacted
     seen.mark([job(3)])
     assert seen.load() == {job(i).jd_url for i in range(4)}
+    abandoned = p.parent / ".seen.json.interrupted.tmp"
+    abandoned.write_text("{}")
     seen.clear()
-    assert not p.exists() and not journal.exists()
+    assert not p.exists() and not journal.exists() and not abandoned.exists()
     seen.compact()
     assert seen.load() == set()
     seen.mark([job(4)])

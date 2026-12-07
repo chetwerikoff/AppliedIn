@@ -42,7 +42,8 @@ function savedAppsSort() {
 }
 
 const state = {
-  apps: [], unassignedReplies: [], replyAssigning: new Set(),
+  apps: [], appsFull: false, appsPartial: false, omittedSkipped: 0, appsReadError: false,
+  unassignedReplies: [], replyAssigning: new Set(),
   tracker: {}, trackerDrafts: {}, trackerSaving: new Set(),
   appFrom: "", appTo: "", appOutcome: "", appDue: false,
   requests: new Set(), launch: null,
@@ -470,6 +471,8 @@ function sendResume(pk, body, accepted) {
   });
 }
 function companyActionAllowed(co) {
+  // A failed partial refresh cannot establish that unseen companies have no hold.
+  if (state.appsPartial && state.appsReadError) return false;
   const key = String(co || "").trim().toLowerCase();
   return !state.apps.some((r) => (co === "__all__"
     || String(r.company || "").trim().toLowerCase() === key) && isReadOnly(r));
@@ -1204,7 +1207,7 @@ function renderTabs() {
   placeTabPill();  // after the active classes change, so it measures the new tab
   // The Logs tab is the roomy version of the live rail — hide the rail there.
   $(".board").classList.toggle("logs-open", state.tab === "logs" || searching);
-  $("#tab-n-apps").textContent = state.apps.length;
+  $("#tab-n-apps").textContent = state.appsPartial ? `${state.apps.length} loaded` : state.apps.length;
   const needs = state.apps.filter((a) => INTERVENTION_ROUTES.has(routeOf(a))).length;
   const stuck = state.apps.filter(isStuck).length;
   const needsTotal = needs + (state.unassignedReplies || []).length;
@@ -1216,7 +1219,8 @@ function renderTabs() {
 let _coSig = null;
 function renderCoFilter() {
   const sel = $("#co-filter");
-  const cos = [...new Set([...state.apps.map((a) => a.company), ...state.careerCompanies].filter(Boolean))]
+  const cos = [...new Set([...state.apps.map((a) => a.company), ...state.careerCompanies,
+    ...(state.appsPartial ? [state.coFilter] : [])].filter(Boolean))]
     .sort((a, b) => a.localeCompare(b));
   if (state.coFilter && !cos.includes(state.coFilter)) { state.coFilter = ""; _coSig = null; }
   sel.classList.toggle("on", !!state.coFilter);
@@ -2308,6 +2312,9 @@ function diagnosticSec(rows, title, hint, cls) {
     </article>`).join("")}</div></section>`;
 }
 function viewPipeline() {
+  if (!state.apps.length && state.appsPartial) {
+    return `<div class="empty">No applications in the default view. Use <b>Show skipped history</b> to see the rest.</div>`;
+  }
   if (!state.apps.length) {
     return `<div class="empty"><div class="empty-big">No applications yet</div>
       Click <b>Discover · All</b> above to find jobs from your watchlist.<br>
@@ -2540,14 +2547,16 @@ function viewApps() {
       <td class="t-when">${ago(r.updated_at)}</td>
     </tr>`;
   }).join("");
-  const empty = !state.apps.length
+  const empty = !state.apps.length && state.appsPartial
+    ? `<div class="empty">No applications in the default view. Use <b>Show skipped history</b> to see the rest.</div>`
+    : !state.apps.length
     ? `<div class="empty"><div class="empty-big">No applications yet</div>
         Click <b>Discover</b> above to find and queue jobs,<br>
         then <b>Prepare for review</b> to score and tailor your résumé.</div>`
     : (rows.length ? "" : (filtersActive() ? emptyFiltered()
         : `<div class="empty">Nothing under this status filter yet.</div>`));
-  return `<div class="chips">${chips}</div>
-    <div class="tracker-filters"><label>Applied from<input class="cp-search" type="date" data-app-filter="appFrom" value="${esc(state.appFrom)}"></label><label>Through<input class="cp-search" type="date" data-app-filter="appTo" value="${esc(state.appTo)}"></label><label>Outcome<select class="cp-search" data-app-filter="appOutcome"><option value="">Any outcome</option>${TRACK_OUTCOMES.slice(1).map(([v,l]) => `<option value="${v}" ${state.appOutcome === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><label class="tracker-due-toggle"><input type="checkbox" data-app-filter="appDue" ${state.appDue ? "checked" : ""}>Follow-ups due</label><button class="cp-lk" data-clear-tracker>Clear</button><span class="tracker-count">${allRows.length} results</span></div>
+  return `${state.appsPartial ? `<p class="tracker-hint">Counts and search cover loaded rows only. Show skipped history for the complete list.</p>` : ""}<div class="chips">${chips}</div>
+    <div class="tracker-filters"><label>Applied from<input class="cp-search" type="date" data-app-filter="appFrom" value="${esc(state.appFrom)}"></label><label>Through<input class="cp-search" type="date" data-app-filter="appTo" value="${esc(state.appTo)}"></label><label>Outcome<select class="cp-search" data-app-filter="appOutcome"><option value="">Any outcome</option>${TRACK_OUTCOMES.slice(1).map(([v,l]) => `<option value="${v}" ${state.appOutcome === v ? "selected" : ""}>${l}</option>`).join("")}</select></label><label class="tracker-due-toggle"><input type="checkbox" data-app-filter="appDue" ${state.appDue ? "checked" : ""}>Follow-ups due</label><button class="cp-lk" data-clear-tracker>Clear</button><span class="tracker-count">${allRows.length}${state.appsPartial ? " loaded" : ""} results</span></div>
     ${state.appFrom && state.appTo && state.appFrom > state.appTo ? `<p class="tracker-hint">The start date must be before the end date.</p>` : ""}
     <div class="tablewrap"><table class="data applications-table">
       <colgroup><col class="col-status"><col class="col-company"><col>
@@ -3599,7 +3608,8 @@ function viewProfiles() {
 function paneSig() {
   // A coarse clock so relative ages ("3m ago") refresh eventually even when
   // nothing else moves: at most one background repaint every five minutes.
-  const parts = [state.tab, Math.floor(Date.now() / 300000), appsSig()];
+  const parts = [state.tab, Math.floor(Date.now() / 300000), appsSig(),
+    state.appsPartial, state.omittedSkipped, state.appsReadError];
   if (state.tab === "logs") {
     const e0 = state.events[0] || {};
     parts.push(state.events.length, e0.at || "", e0.kind || "");
@@ -3776,9 +3786,20 @@ function renderPane() {
   _paneSig = paneSig();
 }
 
+function renderAppsScope() {
+  const button = $("#apps-history");
+  if (!button) return;
+  button.hidden = DEMO || (!state.appsPartial && !state.appsFull);
+  button.textContent = state.appsFull ? "Return to default view"
+    : "Show skipped history";
+  button.title = state.appsFull ? "Resume compact polling without ordinary skipped history"
+    : "Load the complete list for filtering, search and details";
+}
 function renderFooter() {
   const n = state.apps.length;
-  $("#foot-count").textContent = `${n} application${n === 1 ? "" : "s"}`;
+  const scope = state.appsPartial ? ` loaded · ${state.omittedSkipped} skipped hidden` : "";
+  $("#foot-count").textContent = `${n} application${n === 1 ? "" : "s"}${scope}${state.appsReadError ? " · refresh failed" : ""}`;
+  renderAppsScope();
   $("#foot-updated").textContent = "updated " + new Date().toLocaleTimeString("en-GB");
 }
 function renderAll() {
@@ -4037,21 +4058,49 @@ function trackScanning() {
   _scanBaselined = true;
 }
 
+// A legacy/cloud payload without the explicit partial marker is complete.
+async function fetchApplications() {
+  const response = await fetch(api(state.appsFull ? "/applications?include_skipped=true" : "/applications"),
+    { headers: auth.header() });
+  if (response.ok === false) throw Error("Applications read failed");
+  const payload = await response.json();
+  if (!Array.isArray(payload.items)) throw Error("Invalid applications response");
+  return payload;
+}
+function acceptApplications(payload) {
+  // Replace rather than merge: rows may move between the default and history
+  // sets. One row per identity even if the underlying scan repeats a key.
+  state.apps = [...new Map(payload.items.filter((r) => !isInternalPk(r.pk))
+    .map((r) => [r.pk, r])).values()];
+  state.appsPartial = payload.partial === true;
+  state.omittedSkipped = state.appsPartial ? (payload.omitted_skipped || 0) : 0;
+  state.appsReadError = false;
+}
+async function setAppsHistory(full) {
+  if (DEMO) return;
+  state.appsFull = full;
+  renderAppsScope();
+  await loadApps();
+}
 async function load() {
   if (DEMO) {
     const d = await import("./demo-data.js");
     state.apps = d.applications;
+    state.appsPartial = false;
+    state.omittedSkipped = 0;
+    state.appsReadError = false;
     const counts = d.stats.counts_by_status || {};
     applyStats({ ...d.stats, apply_mode: "gated", discovering: false,
       processing: false, found_waiting: counts.found || 0 });
     state.paused = d.paused;
     if (!state.events.length) state.events = demoEvents(d.applications);
   } else {
+    const request = ++_appsReadVersion;
     const [apps, stats] = await Promise.all([
-      fetch(api("/applications"), { headers: auth.header() }).then((r) => r.json()),
+      fetchApplications(),
       fetch(api("/stats"), { headers: auth.header() }).then((r) => r.json()),
     ]);
-    state.apps = (apps.items || []).filter((r) => !isInternalPk(r.pk));
+    if (request === _appsReadVersion) acceptApplications(apps);
     applyStats(stats);
     await loadUnassigned();
   }
@@ -4193,9 +4242,9 @@ async function loadApps(refusalEvent = null) {
   const request = ++_appsReadVersion;
   const previous = state.apps;
   try {
-    const a = await fetch(api("/applications"), { headers: auth.header() }).then((r) => r.json());
+    const a = await fetchApplications();
     if (request !== _appsReadVersion) return;
-    state.apps = (a.items || []).filter((r) => !isInternalPk(r.pk));
+    acceptApplications(a);
     pruneReplyEvidence();
     const pk = refusalEvent?.pk;
     if (typeof pk === "string") {
@@ -4233,18 +4282,24 @@ async function loadApps(refusalEvent = null) {
     scheduleFeed();
     if (state.openPk && !$("#drawer").hidden) {
       const current = state.apps.find((item) => item.pk === state.openPk);
-      if (current && (routeOf(current) !== state.openRoute
-          || ownerGateKey(current) !== state.openGateKey)) {
+      if (!current) {
+        // A partial response is not a deletion; do not leave stale controls
+        // open for an unloaded row. It is available via full history.
+        closeDrawer();
+      } else if (routeOf(current) !== state.openRoute
+          || ownerGateKey(current) !== state.openGateKey) {
         openDrawer(current.pk);
       } else if (typeof pk === "string" && pk === state.openPk) {
         refreshReplyNoticeNodes(pk);
       }
     }
   } catch {
+    if (request !== _appsReadVersion) return;
     // A failed authoritative projection may not leave stale "clear" controls.
+    state.appsReadError = true;
     state.apps = state.apps.map((r) => ({ ...r, submit_hold_state: "unknown" }));
     pruneReplyEvidence();
-    renderTabs(); refreshPane();
+    renderTabs(); refreshPane(); renderFooter();
     if (state.openPk && !$("#drawer").hidden) openDrawer(state.openPk);
   }
 }
@@ -5090,10 +5145,23 @@ async function toggleSubmitReview() {
 }
 
 // --- detail drawer ---------------------------------------------------------
+let _drawerOpenVersion = 0;
 function openDrawer(pk) {
+  const version = ++_drawerOpenVersion;
   if (!state.trackerLoaded) loadTracker();
   const r = state.apps.find((a) => a.pk === pk);
-  if (!r) return;
+  if (!r) {
+    // Deep links and activity links can refer to an omitted history row.
+    // This is an explicit detail request, not a reason for default polling
+    // to fetch the full list.
+    if (state.appsPartial && !DEMO) {
+      void setAppsHistory(true).then(() => {
+        if (version === _drawerOpenVersion && state.appsFull
+            && state.apps.some((a) => a.pk === pk)) openDrawer(pk);
+      });
+    }
+    return;
+  }
   const guarded = isReadOnly(r);
   const kind = routeOf(r);
   const links = [["JD", r.jd_url], ["Resume PDF", r.resume_url], ["Screenshot", r.screenshot_url]]
@@ -5411,6 +5479,7 @@ function loadDiff(pk) {
     });
 }
 function closeDrawer() {
+  ++_drawerOpenVersion;
   state.openPk = "";
   rtStop();
   $("#scrim").classList.remove("show");
@@ -6761,6 +6830,7 @@ function wire() {
     state.query = e.target.value;
     renderPane();
   });
+  $("#apps-history")?.addEventListener("click", () => setAppsHistory(!state.appsFull));
   $("#refresh-btn").addEventListener("click", async () => {
     if (DEMO) { renderAll(); toast("Refreshed."); return; }
     await Promise.all([loadApps(), pollStats(), loadCompanies()]);

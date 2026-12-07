@@ -2254,9 +2254,12 @@ def create_app() -> FastAPI:
             try:
                 emit("running", agent="workflow", company=company, pk=pk,
                      detail=f"▶ tailoring a résumé for {title} @ {company}…")
-                run_job(pk, stores)
-                emit("applied", agent="workflow", company=company, pk=pk,
-                     detail=f"{company}: résumé tailored — download it from the card")
+                outcome = run_job(pk, stores) or {}
+                result = outcome.get("result")
+                if (result in {"prepared", "queued_apply"}
+                        or (result == "gated" and outcome.get("question", "").startswith("Ready to apply"))):
+                    emit("applied", agent="workflow", company=company, pk=pk,
+                         detail=f"{company}: résumé tailored — download it from the card")
             except Exception:
                 logging.getLogger("server").exception("tailor-text failed")
             finally:

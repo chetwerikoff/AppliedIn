@@ -1071,9 +1071,21 @@ def create_app() -> FastAPI:
         # evidence. Keep reapplication families for the profile selector.
         omitted = 0
         if settings.mode == "local" and not include_skipped and not reply_error:
+            # A family base may be referenced by another row even if its own
+            # legacy data lacks the reverse reapplication pointer.
+            family_bases = {
+                pk.split("~", 1)[0] for row in rows
+                if isinstance((pk := row.get("pk")), str) and "~" in pk
+            }
+            family_bases.update(row["reapplied_from"] for row in rows
+                                if isinstance(row.get("reapplied_from"), str)
+                                and row["reapplied_from"])
+
             def historical(row):
-                return (row.get("status") == "skipped" and row.get("pk")
+                return (row.get("status") == "skipped"
+                        and isinstance(row.get("pk"), str) and row["pk"]
                         and row["pk"] not in grouped
+                        and row["pk"] not in family_bases
                         and not row.get("possible_submission")
                         and row.get("fail_kind") != "uncertain"
                         and row.get("gate_reason") != "submit_uncertain"
@@ -1083,22 +1095,28 @@ def create_app() -> FastAPI:
                         and not row.get("reapplied_as")
                         and "~" not in row["pk"])
 
-            if any(historical(row) for row in rows):
-                # Key presence is conservative even for an unreadable value.
-                # A failed enumeration retains all rows for normal projection.
+            candidates = [row["pk"] for row in rows if historical(row)]
+            if candidates:
+                # Batch the same GET evidence used by submit_hold rather than
+                # projecting every skipped row. Unlike MGET, GET also reports
+                # wrong-type keys as errors, not as missing keys.
+                clear = set()
                 try:
-                    held = set()
-                    for key in stores.tracking.r.scan_iter(match="submit_hold:*", count=512):
-                        if isinstance(key, bytes):
-                            key = key.decode("utf-8")
-                        if not isinstance(key, str) or not key.startswith("submit_hold:"):
-                            raise ValueError("Invalid submission hold key")
-                        held.add(key.removeprefix("submit_hold:"))
+                    for start in range(0, len(candidates), 512):
+                        batch = candidates[start:start + 512]
+                        with stores.tracking.r.pipeline(transaction=False) as pipe:
+                            for pk in batch:
+                                pipe.get(f"submit_hold:{pk}")
+                            values = pipe.execute()
+                        if len(values) != len(batch):
+                            raise ValueError("Incomplete submission hold lookup")
+                        clear.update(pk for pk, value in zip(batch, values) if not value)
                 except Exception:
-                    held = None
-                if held is not None:
+                    # Failed/unknown evidence is not permission to hide rows.
+                    clear.clear()
+                if clear:
                     selected = [row for row in rows
-                                if not historical(row) or row["pk"] in held]
+                                if not historical(row) or row["pk"] not in clear]
                     omitted = len(rows) - len(selected)
                     rows = selected
         # Hold evaluation uses the RAW row and the existing independent key before

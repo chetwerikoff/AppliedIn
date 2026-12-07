@@ -690,9 +690,13 @@ def test_native_select_can_derive_the_option_without_a_model_guessed_value():
     assert forms.choose_value(control, 'Prefer not to say', '') == '2'
 
 
-async def test_workday_shell_is_not_a_job_description():
+@pytest.mark.parametrize("shell_text", [
+    "Cookies and navigation. " * 30,
+    "Remote work is no longer available. " + "Cookies and navigation. " * 30,
+])
+async def test_workday_shell_is_not_a_job_description(shell_text):
     url = 'https://tenant.wd1.myworkdayjobs.com/careers/job/Remote/Lead_R1'
-    shell = {**page(text='Cookies and navigation. ' * 30),
+    shell = {**page(text=shell_text),
              'url': url, 'description': ''}
     session = SimpleNamespace(navigate=AsyncMock(return_value=shell))
     with pytest.raises(bsk.Unavailable, match='container is empty'):
@@ -3543,3 +3547,13 @@ async def test_posting_reader_reports_observed_same_posting_route():
     assert report["description"] == GOOD.strip()
     assert report["gone"] is False
 
+
+
+async def test_empty_workday_container_preserves_dedicated_removal_notice():
+    url = "https://example-co.wd1.myworkdayjobs.com/careers/job/Remote/Role_R42"
+    session = SimpleNamespace(navigate=AsyncMock(return_value={
+        "url": url, "description": "", "text": "This job is no longer available.",
+        "truncated": False}))
+    result = await bsk._read(session, url)
+    assert result["gone"] is True
+    assert not result["description"]

@@ -1949,3 +1949,142 @@ def test_http_removal_only_closes_original_source_conditionally(
     assert after["jd_text"] == before["jd_text"]
     assert after["posting_guard"] == before["posting_guard"]
     assert not tracking.r.exists(f"lock:job:{pk}")
+
+
+@pytest.mark.parametrize("failure", ["source", "observation", "empty_workday"])
+def test_named_browser_read_exhausts_persisted_budget_at_three(monkeypatch, failure):
+    from datetime import UTC, datetime, timedelta
+    from core.models import JobRecord
+    from tools import browser_runtime, browser_skill as bsk
+
+    url = ("https://example-co.wd1.myworkdayjobs.com/careers/job/Remote/Role_R42"
+           if failure == "empty_workday" else "https://jobs.example.test/postings/42")
+    pk = "example-co#42"
+    tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    assert tracking.put_new(JobRecord(company="example-co", job_id="42",
+                                      title="Test role", jd_url=url, jd_text=""))
+    stores = SimpleNamespace(tracking=tracking)
+    calls = []
+    clock = [datetime(2030, 1, 1, tzinfo=UTC)]
+
+    class Session:
+        def __init__(self, kind):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def navigate(self, target):
+            calls.append(target)
+            if failure == "source":
+                return {"url": "https://jobs.example.test/postings/other",
+                        "description": GOOD}
+            if failure == "observation":
+                exc = bsk.Unavailable("synthetic no-effect observation race")
+                exc.page_read_race = True
+                raise exc
+            return {"url": target, "description": "",
+                    "text": "Remote work is no longer available. " + "Navigation. " * 50}
+
+    monkeypatch.setattr(bsk, "Session", Session)
+    monkeypatch.setattr(browser_runtime, "available", lambda: (True, ""))
+    monkeypatch.setattr(browser_runtime, "run_task", bsk.run_task)
+    monkeypatch.setattr(jd, "_from_new_ats", lambda target: None)
+    monkeypatch.setattr(run, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr("core.events.emit", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "_session_service", lambda: pytest.fail("no preparation"))
+    monkeypatch.setattr(run, "_enqueue_apply", lambda *a, **kw: pytest.fail("no queue"))
+    for attempt in range(1, 4):
+        result = run.run_job(pk, stores)
+        # Reload persisted state from the same isolated backing store.
+        stores.tracking = tracking = RedisTracking(tracking.r)
+        row = tracking.get(pk)
+        assert row["jd_read_attempts"] == attempt
+        assert not row.get("jd_text")
+        assert jd.persisted_named_posting_read_failure(row["jd_read_error"])
+        if attempt < 3:
+            delay = 60 if attempt == 1 else 300
+            assert result["result"] == "deferred"
+            assert row["status"] == "found"
+            assert row["jd_read_retry_at"] == (clock[0] + timedelta(seconds=delay)).isoformat()
+            assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+            clock[0] += timedelta(seconds=delay)
+        else:
+            assert result["result"] == "error"
+            assert result["reason"] == row["fail_kind"] == "posting_reader_unavailable"
+            assert row["status"] == "error"
+            assert row["jd_read_retry_at"] is None
+        assert len(calls) == attempt
+        assert not tracking.r.exists(f"lock:job:{pk}")
+    clock[0] += timedelta(hours=1)
+    assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+    assert calls == [url] * 3
+    assert jd._browser_retry == (0, "")
+
+
+def test_named_failure_then_verified_current_posting_clears_deferral(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from core import steering
+    from tools import posting_guard as pg
+
+    _quiet(monkeypatch)
+    tracking, pk = _synthetic_tracking()
+    stores = SimpleNamespace(tracking=tracking)
+    clock = [datetime(2030, 1, 1, tzinfo=UTC)]
+    url = tracking.get(pk)["jd_url"]
+    calls = []
+    html = "<html><body><h1>Test role</h1><p>" + GOOD + "</p></body></html>"
+    verified = pg.analyze(html, html_variants=[html], source_required=True)
+    verified.update(source_kind="http_html", source_url=url)
+    assert jd.matched_source_witness(tracking.get(pk), verified)
+
+    def fetch(target, kind):
+        calls.append(target)
+        if len(calls) == 1:
+            raise jd.PostingReadUnavailable(
+                "BrowserSkill operation unavailable: posting source changed")
+        return verified
+
+    monkeypatch.setattr(jd, "fetch_jd_meta", fetch)
+    monkeypatch.setattr(run, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(steering, "read", lambda: {"content": ""})
+    monkeypatch.setattr(run, "_effective_prefs", lambda company: object())
+    monkeypatch.setattr(run, "_eligibility_conflict",
+                        lambda *args: "synthetic review-only exclusion")
+    assert run.run_job(pk, stores)["result"] == "deferred"
+    assert tracking.get(pk)["jd_read_attempts"] == 1
+    clock[0] += timedelta(seconds=60)
+    assert run.run_job(pk, stores)["result"] == "skipped"
+    settled = tracking.get(pk)
+    assert settled["jd_text"] == verified["text"]
+    assert settled["posting_guard"]["source_verified"] is True
+    assert settled["jd_read_attempts"] == 0
+    assert settled["jd_read_retry_at"] is None
+    assert settled["jd_read_error"] == ""
+    assert calls == [url, url]
+
+
+@pytest.mark.parametrize("reason", sorted(jd._NAMED_POSTING_READ_FAILURES))
+def test_legacy_saturated_named_found_row_never_reopens_automatically(monkeypatch, reason):
+    from datetime import UTC, datetime, timedelta
+
+    _quiet(monkeypatch)
+    tracking, pk = _synthetic_tracking()
+    clock = datetime(2030, 1, 1, tzinfo=UTC)
+    monkeypatch.setattr(run, "_utc_now", lambda: clock)
+    tracking.set_status(
+        pk, Status.FOUND, jd_read_attempts=3,
+        jd_read_retry_at=(clock - timedelta(seconds=1)).isoformat(),
+        jd_read_error=f"Posting reader unavailable: {reason}. Attempt 3; next eligible not before then.")
+    row = tracking.get(pk)
+    assert not run._reader_eligible(row)
+    # Explicit Retry still uses only the prior time gate.
+    assert run._reader_eligible(row, automatic=False)
+    assert run.run_job(pk, SimpleNamespace(tracking=tracking))["reason"] == "jd_read_not_eligible"
+    assert tracking.get(pk) == row
+    # Counter saturation alone (including a reason with merely similar words)
+    # cannot terminalize unrelated generic reader failures.
+    assert run._reader_eligible({**row, "jd_read_error": "Other source changed"})

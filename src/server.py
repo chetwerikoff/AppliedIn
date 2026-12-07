@@ -2954,9 +2954,11 @@ def create_app() -> FastAPI:
         running right now. `running` is the answer to "why has mine not started":
         either the limit is reached, or that company already has one going."""
         from core import flags
-        from core.apply_queue import ApplyQueue, MAX_ATTEMPTS
+        from core.apply_queue import ApplyQueue, MAX_ATTEMPTS, fold_flat_queue
 
-        q = ApplyQueue(make_stores(settings).tracking.r)
+        stores = make_stores(settings)
+        q = ApplyQueue(stores.tracking.r)
+        fold_flat_queue(stores, q)
         return {**q.depth(), "pending": q.pending(actionable=True), "in_flight": sorted(q.in_flight()),
                 "concurrency": flags.apply_concurrency(),
                 "max_attempts": MAX_ATTEMPTS}
@@ -3246,8 +3248,7 @@ def create_app() -> FastAPI:
         """
         import logging
 
-        from agent.run import run_queued
-        from core.apply_queue import ApplyQueue
+        from core.apply_queue import ApplyQueue, fold_flat_queue
 
         log = logging.getLogger("server")
         company = (body or {}).get("company", "").strip()
@@ -3257,7 +3258,9 @@ def create_app() -> FastAPI:
         q = ApplyQueue(stores.tracking.r)
         co = company.strip().lower()
 
-        # Read-only checks, so a refusal changes nothing.
+        # Fold legacy and newly arrived flat items before checking grouped depth.
+        # This does not authorize or lease work; q.put retains the hold guard.
+        fold_flat_queue(stores, q)
         depth = q.depth()
         waiting = depth["queued"].get(co, 0)
         if co in depth["running"]:

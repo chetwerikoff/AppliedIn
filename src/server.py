@@ -1042,7 +1042,7 @@ def create_app() -> FastAPI:
                                 headers={"Cache-Control": "no-store"}) from None
 
     @app.get("/applications")
-    def applications():
+    def applications(include_skipped: bool = False):
         stores = make_stores(settings)
         rows = [r for r in stores.tracking.all() if _is_job_row(r)]
         replies, reply_error = [], None
@@ -1066,6 +1066,59 @@ def create_app() -> FastAPI:
                 })
         for items in grouped.values():
             items.sort(key=lambda item: _reply_sort_timestamp(item["date"]), reverse=True)
+        # Omit only ordinary skipped history on the local default read. A
+        # skipped status is not proof of a clear hold or absence of reply
+        # evidence. Keep reapplication families for the profile selector.
+        omitted = 0
+        if settings.mode == "local" and not include_skipped and not reply_error:
+            # A family base may be referenced by another row even if its own
+            # legacy data lacks the reverse reapplication pointer.
+            family_bases = {
+                pk.split("~", 1)[0] for row in rows
+                if isinstance((pk := row.get("pk")), str) and "~" in pk
+            }
+            family_bases.update(row["reapplied_from"] for row in rows
+                                if isinstance(row.get("reapplied_from"), str)
+                                and row["reapplied_from"])
+
+            def historical(row):
+                return (row.get("status") == "skipped"
+                        and isinstance(row.get("pk"), str) and row["pk"]
+                        and row["pk"] not in grouped
+                        and row["pk"] not in family_bases
+                        and not row.get("possible_submission")
+                        and row.get("fail_kind") != "uncertain"
+                        and row.get("gate_reason") != "submit_uncertain"
+                        and not row.get("confirmation_id")
+                        and not row.get("applied_at")
+                        and not row.get("reapplied_from")
+                        and not row.get("reapplied_as")
+                        and "~" not in row["pk"])
+
+            candidates = [row["pk"] for row in rows if historical(row)]
+            if candidates:
+                # Batch the same GET evidence used by submit_hold rather than
+                # projecting every skipped row. Unlike MGET, GET also reports
+                # wrong-type keys as errors, not as missing keys.
+                clear = set()
+                try:
+                    for start in range(0, len(candidates), 512):
+                        batch = candidates[start:start + 512]
+                        with stores.tracking.r.pipeline(transaction=False) as pipe:
+                            for pk in batch:
+                                pipe.get(f"submit_hold:{pk}")
+                            values = pipe.execute()
+                        if len(values) != len(batch):
+                            raise ValueError("Incomplete submission hold lookup")
+                        clear.update(pk for pk, value in zip(batch, values) if not value)
+                except Exception:
+                    # Failed/unknown evidence is not permission to hide rows.
+                    clear.clear()
+                if clear:
+                    selected = [row for row in rows
+                                if not historical(row) or row["pk"] not in clear]
+                    omitted = len(rows) - len(selected)
+                    rows = selected
         # Hold evaluation uses the RAW row and the existing independent key before
         # the dashboard drops storage-only evidence. No state is written here.
         payload = {"items": [
@@ -1078,6 +1131,8 @@ def create_app() -> FastAPI:
             }
             for r in rows
         ]}
+        if settings.mode == "local":
+            payload.update(partial=bool(omitted), omitted_skipped=omitted)
         if reply_error:
             payload.update(replies=[], error=reply_error)
         return payload

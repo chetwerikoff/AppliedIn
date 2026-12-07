@@ -307,3 +307,31 @@ def test_cloud_mode_does_not_acquire_a_local_daemon_lock(tmp_path, monkeypatch):
     with daemon._instance_owner():
         pass
     assert not (tmp_path / "synthetic").exists()
+
+
+def test_main_owned_compacts_seen_before_starting_workers(monkeypatch):
+    from types import SimpleNamespace
+    from tools import seen
+
+    order = []
+    monkeypatch.setattr(daemon, "make_stores",
+                        lambda: SimpleNamespace(queue=SimpleNamespace(drain=lambda: None)))
+    monkeypatch.setattr(seen, "compact", lambda: order.append("compact"))
+    monkeypatch.setattr(daemon, "_recover_orphans", lambda *_: None)
+    monkeypatch.setenv("APPLIEDIN_DISCOVERY", "on")
+
+    class Thread:
+        def __init__(self, *, name, **kwargs):
+            self.name = name
+
+        def start(self):
+            assert order[0] == "compact"
+            order.append(self.name)
+
+    monkeypatch.setattr(daemon.threading, "Thread", Thread)
+    for name in ("_start_imap_poller", "_start_funding_poller",
+                 "_start_outreach_followups", "_start_outreach_pixel", "_serve_http"):
+        monkeypatch.setattr(daemon, name, lambda *args: None)
+    monkeypatch.setattr("core.config.get_settings", lambda: SimpleNamespace())
+    daemon._main_owned()
+    assert order == ["compact", "discovery", "evaluate", "apply", "heartbeat"]

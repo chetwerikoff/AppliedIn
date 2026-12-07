@@ -570,6 +570,8 @@ def is_retryable(result: dict) -> tuple[bool, str]:
 
 def fold_flat_queue(stores, q: ApplyQueue) -> None:
     """Expose retained flat ingress to explicit company drains, never dispatch it."""
+    if not hasattr(getattr(stores, "queue", None), "drain"):
+        return  # Only the local flat queue has this compatibility path.
     items = stores.queue.drain(stores.apply_queue)
     for index, item in enumerate(items):
         try:

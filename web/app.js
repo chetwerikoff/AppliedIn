@@ -2276,6 +2276,7 @@ function foundSec(rows) {
 
 function closedSec(rows) {
   const n = rows.length;
+  const loaded = state.appsPartial ? " loaded" : "";
   if (!n) return "";
   const fails = rows.filter(isStuck);
   const skips = rows.filter((r) => !isStuck(r));
@@ -2293,10 +2294,10 @@ function closedSec(rows) {
       title="${open ? "Hide" : "Show"} closed work">
       <span class="ps-caret">${open ? "▾" : "▸"}</span>
       <span class="ps-name">Closed</span>
-      <span class="ps-n mono">${n}</span>
+      <span class="ps-n mono">${n}${loaded}</span>
       ${fails.length ? `<span class="ps-chip bad">${fails.length} failed</span>` : ""}
-      ${skips.length ? `<span class="ps-chip">${skips.length} skipped</span>` : ""}
-      <span class="ps-hint">Reference only. Nothing here is waiting on you.</span>
+      ${skips.length ? `<span class="ps-chip">${skips.length} skipped${loaded}</span>` : ""}
+      <span class="ps-hint">Reference only. Nothing here is waiting on you.${state.appsPartial ? " Show skipped history to see omitted rows." : ""}</span>
     </button>
     ${body}
   </section>`;

@@ -302,3 +302,52 @@ test('failed or superseded full-history read cannot authorize Undo', async () =>
     assert.equal(h.state.approvingAll, false);
   }
 });
+
+
+test('Pipeline Closed counts qualify compact rows and keep complete counts unchanged', async () => {
+  const h = harness();
+  h.state.tab = 'pipeline';
+  const retained = row('retained-skipped', 'skipped');
+  const failed = row('failed', 'failed');
+  const omitted = row('omitted-skipped', 'skipped');
+  const compact = {items: [retained, failed], partial: true, omitted_skipped: 1};
+  const complete = {items: [retained, failed, omitted], partial: false, omitted_skipped: 0};
+  const closed = () => {
+    const html = h.run('viewPipeline()');
+    const section = html.match(/<section class="psec ps-closed">[\s\S]*?<\/section>/);
+    assert.ok(section, 'Pipeline renders its Closed section');
+    return section[0];
+  };
+
+  const initial = h.run('load()');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve(compact);
+  await initial;
+  assert.match(closed(), /class="ps-n mono">2 loaded<\/span>/);
+  assert.match(closed(), /class="ps-chip">1 skipped loaded<\/span>/);
+  assert.match(closed(), /class="ps-chip bad">1 failed<\/span>/);
+  assert.match(closed(), /Show skipped history to see omitted rows/);
+  assert.deepEqual(h.requests.filter(url => url.startsWith('/applications')), ['/applications']);
+
+  const expand = h.run('setAppsHistory(true)');
+  assert.equal(h.pending[0].url, '/applications?include_skipped=true');
+  h.pending.shift().resolve(complete);
+  await expand;
+  const fullSection = closed();
+  assert.match(fullSection, /class="ps-n mono">3<\/span>/);
+  assert.match(fullSection, /class="ps-chip">2 skipped<\/span>/);
+  assert.match(fullSection, /class="ps-chip bad">1 failed<\/span>/);
+  assert.doesNotMatch(fullSection, /loaded|Show skipped history/);
+
+  const back = h.run('setAppsHistory(false)');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve(compact);
+  await back;
+  assert.match(closed(), /class="ps-n mono">2 loaded<\/span>/);
+
+  const legacy = h.run('loadApps()');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve({items: complete.items});
+  await legacy;
+  assert.equal(closed(), fullSection);
+});

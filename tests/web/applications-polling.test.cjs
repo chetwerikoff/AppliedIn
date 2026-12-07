@@ -1,0 +1,184 @@
+// Offline VM regressions for the real applications loading and view functions.
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const source = fs.readFileSync(path.join(__dirname, '../../web/app.js'), 'utf8')
+  .replace("import { showSteering } from './steering.js';", 'const showSteering = () => {};')
+  .replace('import { auth } from "./auth.js";', 'const auth = { header: () => ({}) };')
+  .replace(/\nboot\(\);\s*$/, '');
+
+function row(id, status = 'found', fields = {}) {
+  return {pk: 'example-co#' + id, company: 'example-co', title: 'Test Role ' + id,
+    status, submit_hold_state: 'clear', updated_at: '2026-01-01T00:00:00Z',
+    ...fields};
+}
+const ready = row('ready', 'tailored');
+const held = row('held', 'skipped', {submit_hold_state: 'blocked'});
+const history = row('history', 'skipped', {skip_reason: 'low_score'});
+const applied = row('applied', 'applied', {applied_at: '2026-01-01T00:00:00Z',
+  replies: [{record_id: 'test-reply', label: 'assessment', subject: 'Test reply'}]});
+const partial = {items: [ready, held, applied], partial: true, omitted_skipped: 1};
+const full = {items: [ready, held, applied, history], partial: false, omitted_skipped: 0};
+
+function harness() {
+  const nodes = new Map(), requests = [], pending = [];
+  const node = selector => {
+    if (!nodes.has(selector)) nodes.set(selector, {hidden: true, textContent: '',
+      innerHTML: '', classList: {add() {}, remove() {}, toggle() {}}, dataset: {},
+      value: '', setAttribute() {}});
+    return nodes.get(selector);
+  };
+  const context = vm.createContext({
+    window: {APPLIEDIN_CONFIG: {}, addEventListener() {}},
+    document: {querySelector: node, querySelectorAll: () => [], body: {},
+      documentElement: {dataset: {}}},
+    location: {hash: '', search: ''}, URLSearchParams, CSS: {escape: s => s},
+    localStorage: {getItem: () => null, setItem() {}},
+    setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    console, fetch(url) {
+      requests.push(url);
+      if (url === '/stats') return Promise.resolve({json: async () => ({})});
+      if (url === '/replies/unassigned') return Promise.resolve({json: async () => ({replies: []})});
+      if (url !== '/applications' && url !== '/applications?include_skipped=true') {
+        throw Error('Unexpected request: ' + url);
+      }
+      return new Promise((resolve, reject) => pending.push({
+        url, resolve: payload => resolve({ok: true, json: async () => payload}), reject,
+      }));
+    },
+  });
+  vm.runInContext(source, context, {filename: 'web/app.js'});
+  vm.runInContext([
+    'renderAll = () => renderFooter();', 'renderTabs = () => {};', 'refreshPane = () => {};',
+    'scheduleFeed = () => {};', 'migrateReviewSkips = async () => {};',
+    'loadTracker = () => {};', 'appliedProfHtml = () => "";', 'againHtml = () => "";',
+  ].join('\n'), context);
+  const state = vm.runInContext('state', context);
+  state.tab = 'apps';
+  return {state, node, requests, pending, run: code => vm.runInContext(code, context),
+    keys: () => Array.from(state.apps, a => a.pk)};
+}
+
+test('initial and normal refresh are compact; explicit history preserves filters, identity and actions', async () => {
+  const h = harness();
+  const initial = h.run('load()');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve(partial);
+  await initial;
+  assert.equal(h.state.appsPartial, true);
+  assert.equal(h.node('#apps-history').hidden, false);
+  assert.match(h.node('#foot-count').textContent, /3 applications loaded.*1 skipped hidden/);
+  assert.equal(h.run('routeOf(state.apps[1])'), 'portal_check');
+  assert.equal(h.run('companyActionAllowed("example-co")'), false);
+  assert.equal(h.run('rowActionAllowed("example-co#history", "force-apply")'), false);
+  h.state.filter = 'closed';
+  h.state.query = 'history';
+  h.state.appsSort = {key: 'company', direction: 'asc'};
+  assert.match(h.run('viewApps()'), /Counts and search cover loaded rows only/);
+  assert.doesNotMatch(h.run('viewApps()'), /data-pk="example-co#history"/);
+
+  const normal = h.run('loadApps()');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve(partial);
+  await normal;
+
+  const onDemand = h.run('setAppsHistory(true)');
+  assert.equal(h.pending[0].url, '/applications?include_skipped=true');
+  h.pending.shift().resolve({...full, items: [...full.items, history]});
+  await onDemand;
+  assert.equal(h.state.appsPartial, false);
+  assert.equal(h.keys().length, 4);
+  assert.match(h.run('viewApps()'), /data-pk="example-co#history"/);
+  assert.doesNotMatch(h.run('viewApps()'), /Counts and search cover loaded rows only/);
+  assert.equal(h.state.filter, 'closed');
+  assert.equal(h.state.appsSort.key, 'company');
+  assert.equal(h.run('rowActionAllowed("example-co#history", "force-apply")'), true);
+  assert.equal(h.run('companyActionAllowed("example-co")'), false);
+  assert.equal(h.node('#apps-history').textContent, 'Return to default view');
+
+  const refreshHistory = h.run('loadApps()');
+  assert.equal(h.pending[0].url, '/applications?include_skipped=true');
+  h.pending.shift().resolve(full);
+  await refreshHistory;
+
+  const back = h.run('setAppsHistory(false)');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve({items: [held, applied, {...history, status: 'found'}],
+    partial: true, omitted_skipped: 1});
+  await back;
+  assert.deepEqual(h.keys(), [held.pk, applied.pk, history.pk]);
+  assert.equal(h.run('rowActionAllowed("example-co#ready", "apply-now")'), false);
+  assert.equal(h.run('rowActionAllowed("example-co#history", "run-now")'), true);
+  assert.equal(h.node('#apps-history').textContent, 'Show skipped history');
+});
+
+test('late full or initial payload and late failure cannot overwrite the current view', async () => {
+  const h = harness();
+  const initial = h.run('load()');
+  const newer = h.run('loadApps()');
+  const oldInitial = h.pending.shift(), newDefault = h.pending.shift();
+  newDefault.resolve(partial);
+  await newer;
+  oldInitial.resolve(full);
+  await initial;
+  assert.equal(h.state.appsPartial, true);
+
+  const expand = h.run('setAppsHistory(true)');
+  const shrink = h.run('setAppsHistory(false)');
+  const oldFull = h.pending.shift(), latest = h.pending.shift();
+  latest.resolve(partial);
+  await shrink;
+  oldFull.resolve(full);
+  await expand;
+  assert.deepEqual(h.keys(), partial.items.map(a => a.pk));
+  assert.equal(h.state.appsPartial, true);
+
+  const olderFailure = h.run('loadApps()');
+  const newest = h.run('loadApps()');
+  const failure = h.pending.shift(), success = h.pending.shift();
+  success.resolve(partial);
+  await newest;
+  failure.reject(Error('old request failed'));
+  await olderFailure;
+  assert.equal(h.state.appsReadError, false);
+  assert.equal(h.state.apps[0].submit_hold_state, 'clear');
+});
+
+test('legacy complete lists remain complete and failed partial refresh stays fail-closed', async () => {
+  const h = harness();
+  const legacy = h.run('load()');
+  h.pending.shift().resolve({items: full.items});
+  await legacy;
+  assert.equal(h.state.appsPartial, false);
+  assert.equal(h.node('#apps-history').hidden, true);
+  assert.equal(h.keys().length, 4);
+
+  const compact = h.run('loadApps()');
+  h.pending.shift().resolve(partial);
+  await compact;
+  const fail = h.run('loadApps()');
+  h.pending.shift().reject(Error('synthetic outage'));
+  await fail;
+  assert.equal(h.state.appsReadError, true);
+  assert.equal(h.run('companyActionAllowed("example-co-omitted")'), false);
+  assert.equal(h.run('rowActionAllowed("example-co#ready", "apply-now")'), false);
+  assert.match(h.node('#foot-count').textContent, /refresh failed/);
+});
+
+test('explicit detail lookup for an omitted row requests history rather than silently failing', async () => {
+  const h = harness();
+  const initial = h.run('load()');
+  h.pending.shift().resolve(partial);
+  await initial;
+  h.run('openDrawer("example-co#history")');
+  assert.equal(h.pending[0].url, '/applications?include_skipped=true');
+  // Isolate the existing drawer rendering from the data loading contract.
+  h.run('openDrawer = pk => { state.openPk = pk; };');
+  h.pending.shift().resolve(full);
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  assert.equal(h.state.openPk, history.pk);
+  assert.equal(h.state.appsPartial, false);
+});

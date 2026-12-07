@@ -4187,12 +4187,15 @@ async function loadCompanies() {
   renderCompanyOptions();   // keep the custom-role datalist in step
 }
 
+let _unassignedReadVersion = 0;
 async function loadUnassigned() {
+  const request = ++_unassignedReadVersion;
   if (DEMO) { state.unassignedReplies = []; return; }
   try {
     const response = await fetch(api("/replies/unassigned"), { headers: auth.header() });
     const payload = await response.json();
-    state.unassignedReplies = Array.isArray(payload.replies) ? payload.replies : [];
+    if (request === _unassignedReadVersion)
+      state.unassignedReplies = Array.isArray(payload.replies) ? payload.replies : [];
   } catch { /* Keep the last successful reply list during a transient outage. */ }
 }
 
@@ -4241,6 +4244,7 @@ async function loadApps(refusalEvent = null) {
   if (DEMO) return;
   const request = ++_appsReadVersion;
   const previous = state.apps;
+  const previousScope = [state.appsPartial, state.omittedSkipped, state.appsReadError];
   try {
     const a = await fetchApplications();
     if (request !== _appsReadVersion) return;
@@ -4261,6 +4265,7 @@ async function loadApps(refusalEvent = null) {
       }
     }
     await loadUnassigned();
+    if (request !== _appsReadVersion) return;
     await migrateReviewSkips();
     if (request !== _appsReadVersion) return;
     pruneReplyEvidence();
@@ -4274,7 +4279,9 @@ async function loadApps(refusalEvent = null) {
       // the refusal-only case updates one card without a full-pane repaint.
       const otherRowsSame = JSON.stringify(previous.filter((r) => r.pk !== pk))
         === JSON.stringify(state.apps.filter((r) => r.pk !== pk));
-      if (otherRowsSame && repaintRefusalRow(pk, before, current))
+      const scopeSame = previousScope[0] === state.appsPartial
+        && previousScope[1] === state.omittedSkipped && previousScope[2] === state.appsReadError;
+      if (otherRowsSame && scopeSame && repaintRefusalRow(pk, before, current))
         _paneSig = paneSig();
       else refreshPane();
     } else refreshPane();
@@ -4300,7 +4307,10 @@ async function loadApps(refusalEvent = null) {
     state.apps = state.apps.map((r) => ({ ...r, submit_hold_state: "unknown" }));
     pruneReplyEvidence();
     renderTabs(); refreshPane(); renderFooter();
-    if (state.openPk && !$("#drawer").hidden) openDrawer(state.openPk);
+    if (state.openPk && !$("#drawer").hidden) {
+      if (state.apps.some((r) => r.pk === state.openPk)) openDrawer(state.openPk);
+      else closeDrawer();
+    }
   }
 }
 

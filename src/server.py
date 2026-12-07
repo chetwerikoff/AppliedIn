@@ -1042,7 +1042,7 @@ def create_app() -> FastAPI:
                                 headers={"Cache-Control": "no-store"}) from None
 
     @app.get("/applications")
-    def applications():
+    def applications(include_skipped: bool = False):
         stores = make_stores(settings)
         rows = [r for r in stores.tracking.all() if _is_job_row(r)]
         replies, reply_error = [], None
@@ -1066,6 +1066,41 @@ def create_app() -> FastAPI:
                 })
         for items in grouped.values():
             items.sort(key=lambda item: _reply_sort_timestamp(item["date"]), reverse=True)
+        # Omit only ordinary skipped history on the local default read. A
+        # skipped status is not proof of a clear hold or absence of reply
+        # evidence. Keep reapplication families for the profile selector.
+        omitted = 0
+        if settings.mode == "local" and not include_skipped and not reply_error:
+            def historical(row):
+                return (row.get("status") == "skipped" and row.get("pk")
+                        and row["pk"] not in grouped
+                        and not row.get("possible_submission")
+                        and row.get("fail_kind") != "uncertain"
+                        and row.get("gate_reason") != "submit_uncertain"
+                        and not row.get("confirmation_id")
+                        and not row.get("applied_at")
+                        and not row.get("reapplied_from")
+                        and not row.get("reapplied_as")
+                        and "~" not in row["pk"])
+
+            if any(historical(row) for row in rows):
+                # Key presence is conservative even for an unreadable value.
+                # A failed enumeration retains all rows for normal projection.
+                try:
+                    held = set()
+                    for key in stores.tracking.r.scan_iter(match="submit_hold:*", count=512):
+                        if isinstance(key, bytes):
+                            key = key.decode("utf-8")
+                        if not isinstance(key, str) or not key.startswith("submit_hold:"):
+                            raise ValueError("Invalid submission hold key")
+                        held.add(key.removeprefix("submit_hold:"))
+                except Exception:
+                    held = None
+                if held is not None:
+                    selected = [row for row in rows
+                                if not historical(row) or row["pk"] in held]
+                    omitted = len(rows) - len(selected)
+                    rows = selected
         # Hold evaluation uses the RAW row and the existing independent key before
         # the dashboard drops storage-only evidence. No state is written here.
         payload = {"items": [
@@ -1078,6 +1113,8 @@ def create_app() -> FastAPI:
             }
             for r in rows
         ]}
+        if settings.mode == "local":
+            payload.update(partial=bool(omitted), omitted_skipped=omitted)
         if reply_error:
             payload.update(replies=[], error=reply_error)
         return payload

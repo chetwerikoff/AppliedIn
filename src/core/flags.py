@@ -31,12 +31,6 @@ def _redis() -> Any:
     return redis.Redis.from_url(get_settings().redis_url, decode_responses=True)
 
 
-# Flags that change what the apply loop may dispatch. Writing any other flag
-# (heartbeat, last_discovery_at, llm_error, fetch_refused) must not wake it.
-APPLY_WAKE_FLAGS = frozenset(
-    {"paused", "paused_reason", "paused_auto", "apply_mode", "apply_concurrency"})
-
-
 def get_flag(name: str, default: str = "") -> str:
     try:
         v = _redis().hget(_KEY, name)
@@ -50,13 +44,6 @@ def set_flag(name: str, value: str) -> None:
         _redis().hset(_KEY, name, value)
     except Exception:
         log.debug("set_flag failed", exc_info=True)
-    else:
-        # Only what the idle apply loop may start is worth waking it for. The
-        # heartbeat alone writes every 10 s, so waking on every flag would end
-        # the idle wait about six times a minute (#439).
-        if name in APPLY_WAKE_FLAGS:
-            from .apply_wake import wake
-            wake()
 
 
 def submit_review_enabled() -> bool:
@@ -420,10 +407,8 @@ def set_manual_pause(on: bool) -> None:
     an unrelated write to the hash can never drop the owner's choice.
 
     Pausing removes the auto marker, so the pause can never be released by the
-    system, but KEEPS an existing reason: `paused_dispatchable` lets an
-    owner-requested job through a pause only when no reason is set, and a pause
-    pressed over a disconnect fault must not reopen that door. Unpausing clears
-    both."""
+    system, but KEEPS an existing reason: a pause pressed over a disconnect
+    fault must not reopen that door. Unpausing clears both."""
     try:
         with _redis().pipeline(transaction=True) as pipe:
             pipe.hdel(_KEY, "paused_auto")
@@ -435,9 +420,6 @@ def set_manual_pause(on: bool) -> None:
             pipe.execute()
     except Exception:
         log.debug("set_manual_pause failed", exc_info=True)
-    else:
-        from .apply_wake import wake
-        wake()          # a resume must start queued work now, not at the next idle tick
 
 
 def release_auto_pause() -> bool:
@@ -458,8 +440,6 @@ def release_auto_pause() -> bool:
             pipe.hdel(_KEY, "paused_auto", "paused_reason")
             pipe.hset(_KEY, "paused", "no")
             pipe.execute()
-            from .apply_wake import wake
-            wake()
             return True
     except Exception:  # includes WatchError: a racing write wins
         log.debug("release_auto_pause did not release", exc_info=True)
@@ -509,7 +489,7 @@ def bump_stop_epoch() -> int:
 
 # Loops the pipeline cannot function without. Discovery is deliberately absent:
 # it's opt-out via APPLIEDIN_DISCOVERY=off, so its absence is a choice, not a fault.
-_REQUIRED_WORKERS = ("evaluate", "apply")
+_REQUIRED_WORKERS = ("evaluate",)
 _HEARTBEAT_STALE_SECONDS = 90.0  # beat is every ~10s; 90s tolerates a slow host
 
 

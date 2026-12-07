@@ -1,4 +1,5 @@
 """Daemon-PID shutdown regressions use only faked signals, clock and server."""
+import json
 import signal
 import subprocess
 import threading
@@ -368,7 +369,11 @@ def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatc
     assert not q.in_flight() and not q.flushing() and not q.depth()["running"]
     assert {item["pk"] for item in q.pending()} == {
         "example-co#pending", "example-co#flat"}
-    assert next(item for item in q.pending() if item["pk"].endswith("#flat"))["requested"]
+    # The reporting projection omits dispatch metadata; inspect the persisted items.
+    stored = {item["pk"]: item for item in map(
+        json.loads, redis.lrange("applyq:co:example-co", 0, -1))}
+    assert stored["example-co#flat"]["requested"] is True
+    assert stored["example-co#pending"]["requested"] is False
     assert tracking.get("example-co#held")["gate_reason"] == "submit_uncertain"
     assert tracking.get("example-co#tailoring")["status"] == "found"
     from agent.run import _reader_eligible

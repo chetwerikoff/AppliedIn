@@ -168,7 +168,7 @@ def test_company_drain_folds_flat_work_and_stops_with_lease_released(monkeypatch
         mode="local", config_dir="/synthetic", local_dir="/synthetic"))
     app = server.create_app()
     drain = next(route.endpoint for route in app.routes
-                 if route.path == "/actions/drain-company")
+                 if getattr(route, "path", "") == "/actions/drain-company")
     bg = BackgroundTasks()
     result = drain({"company": "example-co"}, bg)
     assert result["ok"] and result["queued"] == 2 and calls == []

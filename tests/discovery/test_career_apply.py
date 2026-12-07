@@ -1,6 +1,7 @@
 """An Apply click authorizes exact rows, never the rest of a company's queue."""
 # ruff: noqa: F811
 
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -49,8 +50,11 @@ def test_manual_apply_queues_only_the_selected_job_without_dispatch(board, monke
     career_apply.run_selected([pk], stores)
     pending = {item["pk"]: item for item in queue.pending()}
     assert set(pending) == {pk, "acme#unselected"}
-    assert pending[pk]["requested"] is True
-    assert pending["acme#unselected"]["requested"] is False
+    # pending() is a reporting view, not the stored dispatch payload.
+    stored = {item["pk"]: item for item in map(
+        json.loads, queue.r.lrange("applyq:co:acme", 0, -1))}
+    assert stored[pk]["requested"] is True
+    assert stored["acme#unselected"]["requested"] is False
     assert stores.tracking.get(pk)["gate_reason"] == ""  # not waiting on a question
     assert not queue.in_flight() and not queue.flushing()
     dispatch.assert_not_called()

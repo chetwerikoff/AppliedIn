@@ -1140,6 +1140,9 @@ def test_ordinary_python_module_daemon_still_enters_workers_and_server(tmp_path)
         # The ordinary startup now resets stale leases and folds flat ingress
         # before creating worker threads. Supply only in-memory storage.
         import fakeredis
+        # Match conftest: redis-py maintenance negotiation must not resolve DNS
+        # for the in-memory connection. The child does not import conftest.
+        fakeredis.FakeRedisConnection.get_resolved_ip = lambda self: "127.0.0.1"
         stores = SimpleNamespace(
             queue=SimpleNamespace(drain=lambda *_a, **_kw: []),
             apply_queue="synthetic",

@@ -560,11 +560,87 @@ def test_capsolver_provider_payloads_error_and_image_text():
     assert cs.solve(task, "KEY", opener=_opener(replies, calls)) == ("T", "AB12")
     assert calls[0][1]["task"] == task
     replies = [{"errorId": 1, "errorCode": "ERROR_1001",
-                "errorDescription": "PRIVATE DATA DO NOT LOG"}]
+                "errorDescription": "Synthetic payment failure"}]
     with pytest.raises(cs.CaptchaError) as exc:
         cs.solve({"type": "ReCaptchaV2EnterpriseTaskProxyLess"}, "KEY",
                  opener=_opener(replies, []))
-    assert exc.value.code == cs.EXIT_ERROR and exc.value.reason == "provider_error"
+    assert exc.value.code == cs.EXIT_ERROR
+    assert exc.value.reason == "provider_error: code=ERROR_1001; description=Synthetic payment failure"
+
+
+@pytest.mark.parametrize("polled", [False, True], ids=["create", "poll"])
+@pytest.mark.parametrize("fields, expected", [
+    ({"errorCode": "ERROR_TEST", "errorDescription": "Payment\nrequired"},
+     "provider_error: code=ERROR_TEST; description=Payment required"),
+    ({}, "provider_error"),
+    ({"errorCode": {"secret": "SYNTHETIC_CLIENT_KEY"},
+      "errorDescription": ["SYNTHETIC_CLIENT_KEY"]}, "provider_error"),
+    ({"errorCode": 123, "errorDescription": None}, "provider_error"),
+    ({"errorCode": "ERROR_TEST", "errorDescription": "token=OTHER_TEST_TOKEN"},
+     "provider_error: code=ERROR_TEST"),
+])
+def test_explicit_provider_error_preserves_exit_and_request_count(polled, fields, expected):
+    calls, sleeps = [], []
+    replies = ([{"taskId": "T"}] if polled else []) + [{"errorId": 1, **fields}]
+    with pytest.raises(cs.CaptchaError) as exc:
+        cs.solve({"type": "ReCaptchaV2TaskProxyLess"}, "SYNTHETIC_CLIENT_KEY",
+                 opener=_opener(replies, calls), sleep=sleeps.append, clock=lambda: 0)
+    assert (exc.value.code, exc.value.reason) == (5, expected)
+    assert [url for url, _ in calls] == [cs.API + "/createTask"] + (
+        [cs.API + "/getTaskResult"] if polled else [])
+    assert sleeps == ([cs.POLL_SECONDS] if polled else [])
+    assert not replies
+
+
+@pytest.mark.parametrize("polled", [False, True], ids=["create", "poll"])
+def test_provider_error_main_logs_safe_bounded_diagnostics(tmp_path, monkeypatch, capsys, polled):
+    key = "SYNTHETIC_CLIENT_KEY"
+    # Put another complete key two characters before the description limit:
+    # clipping before redaction would expose its first two characters.
+    prefix = "Payment required [redacted] "
+    padding = ("retry " * 40)[:238 - len(prefix)]
+    raw_description = "Payment\n\t\u2028\ud800required " + key + " " + padding + key + " later"
+    error = {"errorId": 1, "errorCode": "ERROR_1001 " + key,
+             "errorDescription": raw_description}
+    replies = ([{"taskId": "T"}] if polled else []) + [error]
+    calls, sleeps, evals = [], [], []
+    url = "https://example.test/apply"
+    page = {"url": url, "frames": [{"url": url, "password": False}],
+            "found": [{"kind": "recaptcha", "visible": True, "sitekey": "TEST_SITE",
+                       "receiverCount": 1, "receiver": "test-receiver"}]}
+
+    def fake_eval(session, tab, expression):
+        evals.append(expression)
+        assert expression == cs.DETECT_JS
+        return page
+
+    real_solve = cs.solve
+    monkeypatch.setattr(cs, "evaluate", fake_eval)
+    monkeypatch.setattr(cs, "local_dir", lambda: tmp_path)
+    monkeypatch.setattr(cs, "load_api_key", lambda _: key)
+    monkeypatch.setattr(cs, "solve", lambda task, key: real_solve(
+        task, key, opener=_opener(replies, calls), sleep=sleeps.append, clock=lambda: 0))
+
+    assert cs.main(["--session", "TEST_SESSION"]) == 5
+    raw = (tmp_path / "captcha-log.jsonl").read_text()
+    assert len(raw.splitlines()) == 1
+    record = json.loads(raw)
+    stdout = capsys.readouterr().out
+    assert json.loads(stdout)["reason"] == record["reason"]
+    assert (record["exit"], record["result"]) == (5, "failed")
+    reason = record["reason"]
+    assert reason.startswith("provider_error: code=ERROR_1001 [redacted]; description=")
+    description = reason.split("description=", 1)[1]
+    assert description == (prefix + padding + "[redacted] later")[:240].rstrip()
+    assert len(description) == 240
+    assert all(c.isprintable() for c in reason)
+    assert key not in reason and key not in raw and key not in stdout
+    assert "ERROR_1001" in raw
+    assert evals == [cs.DETECT_JS]
+    assert [url for url, _ in calls] == [cs.API + "/createTask"] + (
+        [cs.API + "/getTaskResult"] if polled else [])
+    assert sleeps == ([cs.POLL_SECONDS] if polled else [])
+    assert not replies
 
 
 def test_capsolver_poll_and_missing_solution():

@@ -749,12 +749,48 @@ def _post(path: str, payload: dict, opener=urllib.request.urlopen) -> dict:
         return json.loads(resp.read().decode())
 
 
+# Bound the code and description independently; redact before clipping.
+_PROVIDER_CODE_LIMIT = 80
+_PROVIDER_DESCRIPTION_LIMIT = 240
+
+
+def _provider_error_reason(response: dict, key: str) -> str:
+    def safe_text(value, limit: int) -> str:
+        if not isinstance(value, str):
+            return ""
+        if key:
+            value = value.replace(key, "[redacted]")
+        # Do not join fragments across control characters. Lone surrogates
+        # are also non-printable and cannot be written to a UTF-8 log.
+        value = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+        if key and key in value:
+            return ""
+        # Omit suspect structured data, URLs and credential-like strings.
+        if re.search(
+            r"(?i)(?:\b(?:client[_ -]?key|api[_ -]?key|website[_ -]?key|"
+            r"access[_ -]?token|token|authorization|password|secret|cookie)\s*[:=]"
+            r"|\bbearer\s+|://|[{}<>]|[A-Za-z0-9_+/=-]{40,})",
+            value,
+        ):
+            return ""
+        return value[:limit].rstrip()
+
+    code = safe_text(response.get("errorCode"), _PROVIDER_CODE_LIMIT)
+    description = safe_text(response.get("errorDescription"), _PROVIDER_DESCRIPTION_LIMIT)
+    reason = "provider_error"
+    if code:
+        reason += f": code={code}"
+    if description:
+        reason += f"{'; ' if code else ': '}description={description}"
+    return reason
+
+
 def solve(task: dict, key: str, *, opener=urllib.request.urlopen, sleep=time.sleep,
           clock=time.monotonic) -> tuple[str, str]:
     try:
         created = _post("/createTask", {"clientKey": key, "task": task}, opener)
         if created.get("errorId"):
-            raise CaptchaError(EXIT_ERROR, "provider_error")
+            raise CaptchaError(EXIT_ERROR, _provider_error_reason(created, key))
         task_id = created.get("taskId", "")
         if created.get("status") == "ready" and created.get("solution"):
             return task_id, _token(created["solution"], task["type"])
@@ -765,7 +801,7 @@ def solve(task: dict, key: str, *, opener=urllib.request.urlopen, sleep=time.sle
             sleep(POLL_SECONDS)
             res = _post("/getTaskResult", {"clientKey": key, "taskId": task_id}, opener)
             if res.get("errorId"):
-                raise CaptchaError(EXIT_ERROR, "provider_error")
+                raise CaptchaError(EXIT_ERROR, _provider_error_reason(res, key))
             if res.get("status") == "ready":
                 return task_id, _token(res.get("solution") or {}, task["type"])
         raise CaptchaError(EXIT_ERROR, "solver_timeout")

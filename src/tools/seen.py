@@ -123,7 +123,8 @@ def compact() -> None:
         temp = None
         try:
             with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                                             dir=p.parent, delete=False) as stream:
+                                             dir=p.parent, prefix=f".{p.name}.",
+                                             suffix=".tmp", delete=False) as stream:
                 temp = Path(stream.name)
                 json.dump(ordered, stream, indent=2)
                 stream.flush()
@@ -144,4 +145,8 @@ def clear() -> None:
         _journal(p).unlink(missing_ok=True)
         p.unlink(missing_ok=True)
         if p.parent.exists():
+            # A process killed before replace can leave an inactive temp file.
+            # Reset must remove those snapshots too; none is a replay source.
+            for temp in p.parent.glob(f".{p.name}.*.tmp"):
+                temp.unlink(missing_ok=True)
             _sync_dir(p.parent)

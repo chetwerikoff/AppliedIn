@@ -24,7 +24,7 @@ const partial = {items: [ready, held, applied], partial: true, omitted_skipped: 
 const full = {items: [ready, held, applied, history], partial: false, omitted_skipped: 0};
 
 function harness() {
-  const nodes = new Map(), requests = [], pending = [];
+  const nodes = new Map(), requests = [], pending = [], reviewPosts = [];
   const node = selector => {
     if (!nodes.has(selector)) nodes.set(selector, {hidden: true, textContent: '',
       innerHTML: '', classList: {add() {}, remove() {}, toggle() {}}, dataset: {},
@@ -38,8 +38,15 @@ function harness() {
     location: {hash: '', search: ''}, URLSearchParams, CSS: {escape: s => s},
     localStorage: {getItem: () => null, setItem() {}},
     setTimeout: () => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
-    console, fetch(url) {
+    console, confirm: () => true, fetch(url, options = {}) {
       requests.push(url);
+      if (url === '/actions/review-decision') {
+        assert.equal(options.method, 'POST');
+        const body = JSON.parse(options.body);
+        reviewPosts.push(body);
+        return Promise.resolve({ok: true, json: async () => ({ok: true,
+          results: body.pks.map(pk => ({pk, ok: true}))})});
+      }
       if (url === '/stats') return Promise.resolve({json: async () => ({})});
       if (url === '/replies/unassigned') return Promise.resolve({json: async () => ({replies: []})});
       if (url !== '/applications' && url !== '/applications?include_skipped=true') {
@@ -58,7 +65,7 @@ function harness() {
   ].join('\n'), context);
   const state = vm.runInContext('state', context);
   state.tab = 'apps';
-  return {state, node, requests, pending, run: code => vm.runInContext(code, context),
+  return {state, node, requests, pending, reviewPosts, run: code => vm.runInContext(code, context),
     keys: () => Array.from(state.apps, a => a.pk)};
 }
 
@@ -181,4 +188,117 @@ test('explicit detail lookup for an omitted row requests history rather than sil
   for (let i = 0; i < 20; i++) await Promise.resolve();
   assert.equal(h.state.openPk, history.pk);
   assert.equal(h.state.appsPartial, false);
+});
+
+
+// Use real reviewAction, post, versioned history loading and rejection notice.
+// Only rendering side effects and the synthetic server transport are stubbed.
+async function rejectedReview() {
+  const h = harness();
+  h.state.tab = 'pipeline';
+  h.run('renderPane = () => {}; loadQueue = async () => {}; scheduleReload = () => {}; toast = () => {};');
+  const first = row('undo-first', 'tailored');
+  const second = row('undo-second', 'tailored');
+  const unrelated = row('unrelated', 'tailored');
+  const initial = h.run('load()');
+  h.pending.shift().resolve({items: [first, second, unrelated], partial: true, omitted_skipped: 1});
+  await initial;
+  h.state.reviewPicked.add(first.pk);
+  h.state.reviewPicked.add(second.pk);
+  await h.run('reviewAction("reject", "example-co")');
+  const ids = [first.pk, second.pk];
+  assert.deepEqual(h.reviewPosts, [{company: 'example-co', pks: ids, action: 'reject'}]);
+  assert.deepEqual(Array.from(h.state.reviewNotices['example-co'].undo), ids);
+  assert.match(h.run('reviewNotice("example-co")'), /Undo rejection/);
+  const rejected = [first, second].map(r => ({...r}));
+  return {h, ids, rejected, unrelated};
+}
+
+const clickUndo = h => h.run('reviewAction("undo", "example-co", state.reviewNotices["example-co"].undo)');
+
+test('reject then compact refresh then Undo retrieves and restores every rejected identity', async () => {
+  const {h, ids, rejected, unrelated} = await rejectedReview();
+  const compact = h.run('loadApps()');
+  assert.equal(h.pending[0].url, '/applications');
+  h.pending.shift().resolve({items: [unrelated], partial: true, omitted_skipped: 3});
+  await compact;
+  assert.deepEqual(h.keys(), [unrelated.pk]);
+  assert.match(h.run('reviewNotice("example-co")'), /Undo rejection/);
+
+  const undo = clickUndo(h);
+  assert.equal(h.pending[0]?.url, '/applications?include_skipped=true',
+    'the existing notice must fetch omitted rejection IDs before posting');
+  assert.equal(h.reviewPosts.length, 1);
+  h.pending.shift().resolve({items: [...rejected, unrelated], partial: false, omitted_skipped: 0});
+  await undo;
+  assert.deepEqual(h.reviewPosts[1], {company: 'example-co', pks: ids, action: 'undo'});
+  assert.equal(h.reviewPosts.length, 2);
+  assert.equal(h.state.apps.find(r => r.pk === ids[0]).status, 'tailored');
+  assert.equal(h.state.apps.find(r => r.pk === ids[1]).status, 'tailored');
+  assert.match(h.state.reviewNotices['example-co'].message, /2 restored to review/);
+});
+
+test('mixed loaded and omitted undo IDs are validated as a complete batch', async () => {
+  const {h, ids, rejected, unrelated} = await rejectedReview();
+  const compact = h.run('loadApps()');
+  h.pending.shift().resolve({items: [rejected[0], unrelated], partial: true, omitted_skipped: 2});
+  await compact;
+  const undo = clickUndo(h);
+  assert.equal(h.pending[0]?.url, '/applications?include_skipped=true');
+  assert.equal(h.reviewPosts.length, 1, 'must not send only the loaded subset');
+  h.pending.shift().resolve({items: [...rejected, unrelated], partial: false});
+  await undo;
+  assert.deepEqual(h.reviewPosts[1], {company: 'example-co', pks: ids, action: 'undo'});
+});
+
+for (const [reason, changed] of [
+  ['missing', () => null],
+  ['wrong company', r => ({...r, company: 'other-example-co'})],
+  ['no longer rejected', r => ({...r, status: 'tailored', review_rejected: false, skip_reason: ''})],
+  ['blocked hold', r => ({...r, submit_hold_state: 'blocked'})],
+  ['unknown hold', r => ({...r, submit_hold_state: 'unknown'})],
+  ['possible submission', r => ({...r, possible_submission: true})],
+]) {
+  test('Undo reports ' + reason + ' without sending a smaller batch', async () => {
+    const {h, ids, rejected, unrelated} = await rejectedReview();
+    const compact = h.run('loadApps()');
+    h.pending.shift().resolve({items: [rejected[0], unrelated], partial: true, omitted_skipped: 2});
+    await compact;
+    const undo = clickUndo(h);
+    assert.equal(h.pending[0]?.url, '/applications?include_skipped=true');
+    const current = changed(rejected[1]);
+    h.pending.shift().resolve({items: [rejected[0], unrelated, ...(current ? [current] : [])], partial: false});
+    await undo;
+    assert.equal(h.reviewPosts.length, 1, 'no undo POST for an invalid batch');
+    const notice = h.state.reviewNotices['example-co'];
+    assert.match(notice.message, /Undo not sent/);
+    assert.ok(notice.errors.some(error => error.includes(ids[1])));
+    assert.deepEqual(Array.from(notice.undo), ids, 'preserve the original notice for a deliberate retry');
+  });
+}
+
+test('failed or superseded full-history read cannot authorize Undo', async () => {
+  for (const supersede of [false, true]) {
+    const {h, ids, rejected, unrelated} = await rejectedReview();
+    const compact = h.run('loadApps()');
+    h.pending.shift().resolve({items: [rejected[0], unrelated], partial: true, omitted_skipped: 2});
+    await compact;
+    const undo = clickUndo(h);
+    const historyRead = h.pending.shift();
+    assert.equal(historyRead?.url, '/applications?include_skipped=true');
+    if (supersede) {
+      const back = h.run('setAppsHistory(false)');
+      h.pending.shift().resolve({items: [rejected[0], unrelated], partial: true, omitted_skipped: 2});
+      await back;
+      historyRead.resolve({items: [...rejected, unrelated], partial: false});
+    } else {
+      historyRead.reject(Error('synthetic read failure'));
+    }
+    await undo;
+    assert.equal(h.reviewPosts.length, 1);
+    const notice = h.state.reviewNotices['example-co'];
+    assert.match(notice.message, /Undo not sent/);
+    assert.ok(ids.every(pk => notice.errors.some(error => error.includes(pk))));
+    assert.equal(h.state.approvingAll, false);
+  }
 });

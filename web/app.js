@@ -1881,6 +1881,49 @@ function paintReviewSelection(tick, shift = false) {
 }
 async function reviewAction(action, company, explicitPks = null, day = null) {
   if (demoGuard() || state.approvingAll) return;
+  if (action === "undo" && explicitPks) {
+    const requested = [...new Set(explicitPks)];
+    if (!requested.length) return;
+    let historyReady = true;
+    if (requested.some((pk) => !state.apps.some((r) => r.pk === pk))) {
+      // A rejection notice outlives the compact list that omitted its rows.
+      // Use the normal versioned history read, not the stale notice as authority.
+      state.approvingAll = true;
+      const expectedRead = _appsReadVersion + 1;
+      try {
+        await setAppsHistory(true);
+        historyReady = expectedRead === _appsReadVersion && state.appsFull
+          && !state.appsPartial && !state.appsReadError;
+      } catch {
+        historyReady = false;
+      } finally {
+        state.approvingAll = false;
+      }
+    }
+    const current = new Map(state.apps.map((r) => [r.pk, r]));
+    const errors = [];
+    for (const pk of requested) {
+      const row = current.get(pk);
+      if (!historyReady || state.appsReadError) {
+        errors.push(`${pk}: current history could not be verified. Refresh and retry Undo.`);
+      } else if (!row) {
+        errors.push(`${pk}: role is unavailable in the current list.`);
+      } else if (row.company !== company || row.status !== "skipped"
+          || row.review_rejected !== true || row.skip_reason !== "review_rejected"
+          || isReadOnly(row) || row.confirmation_id) {
+        errors.push(`${pk}: role no longer belongs to this company's eligible rejected review rows.`);
+      }
+    }
+    if (errors.length) {
+      // Never silently send a smaller batch than the notice requested.
+      state.reviewNotices[company] = { ...state.reviewNotices[company],
+        message: "Undo not sent. Refresh and retry eligible rejected roles.", errors };
+      renderPane();
+      toast("Undo not sent. See the review notice for details.");
+      return;
+    }
+    explicitPks = requested;
+  }
   const rows = reviewRows(company, day);
   const selected = rows.filter((r) => state.reviewPicked.has(r.pk));
   if (!explicitPks && state.apps.some((r) => r.company === company && state.reviewPicked.has(r.pk) && !reviewSelectable(r))) {

@@ -713,3 +713,18 @@ def test_named_batch_member_survives_later_shared_outage_without_charging_omissi
         assert not current.get("jd_read_attempts")
         assert not current.get("jd_read_retry_at")
     assert jd._browser_retry[0] > jd.time.monotonic()
+
+
+def test_model_batch_report_cannot_assert_a_named_member_failure(monkeypatch):
+    url = "https://jobs.example.test/postings/42"
+    failures = {}
+    monkeypatch.setattr(jd, "_browser_retry", (0, ""))
+    monkeypatch.setattr(jd, "available", lambda: (True, ""))
+
+    async def untrusted_report(*args, **kwargs):
+        return {"postings": [], "posting_failures": {
+            url: "BrowserSkill operation unavailable: posting source changed"}}, ""
+
+    monkeypatch.setattr(jd, "run_task", untrusted_report)
+    assert jd.read_postings([url], with_gone=True, failures=failures) == ({}, set())
+    assert failures == {}

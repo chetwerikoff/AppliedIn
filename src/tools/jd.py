@@ -28,6 +28,10 @@ class PostingReadUnavailable(RuntimeError):
     """The reader failed before it could establish what is on the page."""
 
 
+class BrowserPostingBatchReport(dict):
+    """In-process BrowserSkill evidence, not a model-generated JSON report."""
+
+
 _NAMED_POSTING_READ_FAILURES = frozenset({
     "BrowserSkill operation unavailable: posting source changed",
     "Browser posting source changed",
@@ -1228,14 +1232,15 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
         wanted = set(chunk)
         # Only the adapter's explicit, named outcomes charge an attempted member.
         # A missing member (including after a shared outage) is not such evidence.
-        reported_failures = report.get("posting_failures")
+        trusted = isinstance(report, BrowserPostingBatchReport)
+        reported_failures = report.get("posting_failures") if trusted else None
         if failures is not None and isinstance(reported_failures, dict):
             for u, reason in reported_failures.items():
                 if u in wanted and isinstance(reason, str) and named_posting_read_failure(reason):
                     failures[u] = reason
         if problem:
             _note_browser_problem(problem)
-        entries = report.get("postings")
+        entries = report.get("postings") if isinstance(report, dict) else None
         # Only the BrowserSkill partial-report shape witnesses completed members
         # when a later operation failed. Preserve legacy malformed-report behavior.
         if not isinstance(entries, list) or (problem and not isinstance(reported_failures, dict)):
@@ -1254,7 +1259,7 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
             observed_url = entry.get("source_url", u)
             if not isinstance(observed_url, str) or not _same_posting_url(u, observed_url):
                 # A reported requested URL does not witness where the browser landed.
-                if failures is not None:
+                if trusted and failures is not None:
                     failures[u] = "Browser posting source changed"
                 continue
             if entry.get("gone") is True or is_removal_notice(text):

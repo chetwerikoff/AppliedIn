@@ -700,3 +700,40 @@ def test_browser_report_cannot_claim_a_different_observed_route(
     monkeypatch.setattr(browser_runtime, "run_task", misplaced)
     with pytest.raises(jd.PostingReadUnavailable, match="source changed"):
         _no_browser(url)
+
+
+@pytest.mark.parametrize("http_shell", [False, True])
+def test_named_browser_failure_is_not_erased_by_incomplete_ats_fallback(monkeypatch, http_shell):
+    from tools import jd, posting_guard as pg
+
+    url = "https://jobs.example.test/postings/42"
+    ats = pg.analyze("Loading", source_required=True)
+    ats.update(source_kind="ats_html", source_url=url)
+    monkeypatch.setattr(jd, "_from_new_ats", lambda target: None)
+    monkeypatch.setattr(jd, "_from_ats", lambda target: ats)
+    monkeypatch.setattr(jd, "_get", lambda *a: ("<html>Loading</html>", url) if http_shell else None)
+    reason = "BrowserSkill operation unavailable: posting source changed"
+
+    def changed(*args):
+        raise jd.PostingReadUnavailable(reason)
+
+    monkeypatch.setattr(jd, "_from_chrome", changed)
+    with pytest.raises(jd.PostingReadUnavailable, match="posting source changed"):
+        jd.fetch_jd_meta(url)
+
+
+def test_named_failure_cannot_be_replaced_with_cached_unverified_description(monkeypatch):
+    from agent import run
+    from tools import jd
+
+    row = {"jd_url": "https://jobs.example.test/postings/42",
+           "jd_text": "Previously cached description. " * 6}
+    assert not jd._unreadable(row["jd_text"])
+
+    def changed(*args):
+        raise jd.PostingReadUnavailable(
+            "BrowserSkill posting observation changed; retry this posting")
+
+    monkeypatch.setattr(jd, "fetch_jd_meta", changed)
+    with pytest.raises(jd.PostingReadUnavailable, match="observation changed"):
+        asyncio.run(run._jd_meta(row))

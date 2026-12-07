@@ -761,6 +761,10 @@ def _main_owned() -> None:
     if not hasattr(stores.queue, "drain"):
         raise SystemExit("daemon is for local mode; cloud uses EventBridge + SQS triggers.")
 
+    # Replay and compact before any discovery worker can append a mark.
+    from tools import seen
+    seen.compact()
+
     stop_event = threading.Event()
     _recover_orphans(stores)  # never leave a killed apply stuck at 'submitting'
     from core.apply_queue import ApplyQueue, fold_flat_queue

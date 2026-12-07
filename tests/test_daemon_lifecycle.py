@@ -342,7 +342,9 @@ def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatc
     redis.sadd("applyq:inflight", "example-co")
     redis.sadd("applyq:inflight:pks", "example-co#held")
     assert q.start_flush("example-co")
-    created, started = [], []
+    created, started, order = [], [], []
+    from tools import seen
+    monkeypatch.setattr(seen, "compact", lambda: order.append("compact"))
 
     class FakeThread:
         def __init__(self, *, target, args, daemon, name):
@@ -350,12 +352,15 @@ def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatc
             self.name, self.target, self.args = name, target, args
 
         def start(self):
+            assert order and order[0] == "compact"
             started.append(self.name)
+            order.append(self.name)
 
     captured = []
     monkeypatch.setattr(daemon.threading, "Thread", FakeThread)
     monkeypatch.setattr(daemon, "make_stores", lambda: stores)
-    monkeypatch.setattr("core.config.get_settings", lambda: object())
+    monkeypatch.setattr("core.config.get_settings", lambda: SimpleNamespace(
+        mode="local", agent_model=lambda agent: "gemini/test"))
     for name in ("_start_imap_poller", "_start_funding_poller",
                  "_start_outreach_followups", "_start_outreach_pixel"):
         monkeypatch.setattr(daemon, name, lambda *args: None)
@@ -365,6 +370,7 @@ def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatc
     daemon._main_owned()
     expected = {"evaluate", "heartbeat"} | ({"discovery"} if discovery_on else set())
     assert set(created) == set(started) == expected
+    assert order == ["compact", *started]
     assert len(created) == len(expected)
     assert not q.in_flight() and not q.flushing() and not q.depth()["running"]
     assert {item["pk"] for item in q.pending()} == {

@@ -862,7 +862,7 @@ async def _read(session: Session, url: str) -> dict:
     page = await session.navigate(url)
     # PAGE obtains this from location.href, not from the requested route or
     # model-written report. A redirect to another posting is not source proof.
-    from tools.jd import _same_posting_url
+    from tools.jd import _same_posting_url, is_removal_notice
 
     observed = page.get("url")
     if not isinstance(observed, str) or not _same_posting_url(url, observed):
@@ -870,14 +870,15 @@ async def _read(session: Session, url: str) -> dict:
     text = str(page.get("description") or page.get("text") or "").strip()
     if page.get("truncated") and not page.get("description"):
         raise Unavailable("BrowserSkill operation unavailable: posting text was truncated")
-    if _GONE.search(text[:1200]):
+    empty_workday = ('myworkdayjobs.com' in (urlsplit(url).hostname or '')
+                     and '/job/' in urlsplit(url).path
+                     and not str(page.get('description') or '').strip())
+    if empty_workday and not is_removal_notice(text):
+        # A shell can include incidental removal words or exceed the length guard.
+        raise Unavailable("BrowserSkill operation unavailable: Workday JD container is empty")
+    if _GONE.search(text[:1200]) or (empty_workday and is_removal_notice(text)):
         return {"url": url, "source_url": observed,
                 "title": page.get("title", ""), "description": "", "gone": True}
-    if ('myworkdayjobs.com' in (urlsplit(url).hostname or '')
-            and '/job/' in urlsplit(url).path and not page.get('description')):
-        # Cookie banners and 'not found' shells can exceed the text-length guard.
-        # Workday publishes the actual JD in this verified description container.
-        raise Unavailable("BrowserSkill operation unavailable: Workday JD container is empty")
     if len(text) < 400:
         raise Unavailable("BrowserSkill operation unavailable: posting did not finish loading")
     log.info("BrowserSkill posting read (url=%s, characters=%d)", url, len(text))
@@ -888,6 +889,15 @@ async def _read(session: Session, url: str) -> dict:
 async def run_task(task: str, *, report_key: str, model: str = "", timeout_s: int = 300,
                    allow_dirs=None, kind: str = "", urls: list[str] | None = None
                    ) -> tuple[dict, str]:
+    results: list[dict] = []
+    failures: dict[str, str] = {}
+    def partial_report() -> dict:
+        if report_key == "postings":
+            from tools.jd import BrowserPostingBatchReport
+
+            return BrowserPostingBatchReport(postings=results, posting_failures=failures)
+        return {}
+
     try:
         if not urls:
             pattern = r"(?m)^- (https?://\S+)" if report_key == "postings" else r"https?://[^\s<>]+"
@@ -899,8 +909,9 @@ async def run_task(task: str, *, report_key: str, model: str = "", timeout_s: in
         async with asyncio.timeout(timeout_s):
             async with Session(kind or "jd") as session:
                 if report_key == "postings":
-                    results = []
-                    for url in urls:
+                    from tools.jd import named_posting_read_failure
+
+                    for url in dict.fromkeys(urls):
                         try:
                             results.append(await _read(session, url))
                         except Unavailable as exc:
@@ -910,20 +921,24 @@ async def run_task(task: str, *, report_key: str, model: str = "", timeout_s: in
                             # An exact no-effect read race or a known empty page
                             # is local to this URL. Keep earlier members and
                             # continue safely with independent posting URLs.
+                            reason = ("BrowserSkill posting observation changed; retry this posting"
+                                      if exc.page_read_race else str(exc))
+                            if named_posting_read_failure(reason):
+                                failures[url] = reason
                             log.info("BrowserSkill posting member unreadable; deferred")
-                    return {"postings": results}, ""
+                    return partial_report(), ""
                 if report_key == "description":
                     return await _read(session, urls[0]), ""
                 if report_key == "jobs":
                     return await _crawl(session, task, urls[0]), ""
                 raise ValueError(f"Unsupported browser task: {report_key}")
     except asyncio.CancelledError:
-        return {}, "BrowserSkill stopped: browser operation cancelled"
+        return partial_report(), "BrowserSkill stopped: browser operation cancelled"
     except (Unavailable, TimeoutError, ValueError, OSError) as exc:
         if isinstance(exc, Unavailable) and exc.page_read_race:
             # Fixed sanitized category, not an arbitrary CLI error string.
-            return {}, "BrowserSkill posting observation changed; retry this posting"
-        return {}, str(exc) or "BrowserSkill operation unavailable: timed out"
+            return partial_report(), "BrowserSkill posting observation changed; retry this posting"
+        return partial_report(), str(exc) or "BrowserSkill operation unavailable: timed out"
 
 
 async def _crawl(session: Session, task: str, url: str) -> dict:

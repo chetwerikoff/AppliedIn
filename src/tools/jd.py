@@ -28,6 +28,29 @@ class PostingReadUnavailable(RuntimeError):
     """The reader failed before it could establish what is on the page."""
 
 
+class BrowserPostingBatchReport(dict):
+    """In-process BrowserSkill evidence, not a model-generated JSON report."""
+
+
+_NAMED_POSTING_READ_FAILURES = frozenset({
+    "BrowserSkill operation unavailable: posting source changed",
+    "Browser posting source changed",
+    "BrowserSkill posting observation changed; retry this posting",
+    "BrowserSkill operation unavailable: Workday JD container is empty",
+})
+
+
+def named_posting_read_failure(reason: str) -> bool:
+    return reason in _NAMED_POSTING_READ_FAILURES
+
+
+def persisted_named_posting_read_failure(detail: object) -> bool:
+    # Older rows persisted the exact adapter reason inside this fixed envelope.
+    return isinstance(detail, str) and any(
+        detail.startswith(f"Posting reader unavailable: {reason}. Attempt ")
+        for reason in _NAMED_POSTING_READ_FAILURES)
+
+
 _JD_FLOOR = 80
 _JD_NOISE = ("something went wrong", "page not found", "access denied", "enable javascript")
 
@@ -1030,6 +1053,12 @@ def _public_ats(meta: dict | None) -> dict | None:
     return meta
 
 
+def _usable_ats_fallback(url: str, ats: dict | None) -> bool:
+    return bool(ats and not _unreadable(ats.get("text", ""))
+                and pg.valid(ats["text"], ats.get("posting_guard"))
+                and matched_source_witness({"jd_url": url}, ats))
+
+
 def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     """Guarded title, text, posting_guard and provenance for a posting."""
     if not _valid_reader_url(url):
@@ -1048,7 +1077,9 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if html_read is None:
         try:
             seen = _from_chrome(url, kind)
-        except PostingReadUnavailable:
+        except PostingReadUnavailable as exc:
+            if named_posting_read_failure(str(exc)) and not _usable_ats_fallback(url, ats):
+                raise
             # A newly flagged short ATS read must not be dropped just
             # because the slower fallback failed to fetch a longer JD.
             if ats:
@@ -1089,7 +1120,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if len(hit["text"]) < 400:
         try:
             seen = _from_chrome(url, kind)
-        except PostingReadUnavailable:
+        except PostingReadUnavailable as exc:
+            if named_posting_read_failure(str(exc)):
+                if _usable_ats_fallback(url, ats):
+                    return _public_ats(ats)
+                raise
             # Workday and Workable answer HTTP with a near-empty script shell.
             # Without an ATS read, a browser outage here is an outage, exactly
             # as when HTTP fails above, not an unreadable posting (no_jd).
@@ -1147,7 +1182,8 @@ def _get(url: str, headers: dict) -> tuple[str, str] | None:
 
 
 def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
-                  with_gone: bool = False, with_meta: bool = False):
+                  with_gone: bool = False, with_meta: bool = False,
+                  failures: dict[str, str] | None = None):
     """Read several browser-only postings per session. {url: description}.
 
     Meta's postings cannot be read over HTTP at all, so each needs a real browser.
@@ -1162,7 +1198,7 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
     """
     from tools.browser_runtime import TAB_HYGIENE
 
-    urls = [url for url in urls if _valid_reader_url(url)]
+    urls = list(dict.fromkeys(url for url in urls if _valid_reader_url(url)))
     if not urls:
         return ({}, set()) if with_gone else {}
     _check_browser_reader()
@@ -1193,15 +1229,26 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
         except Exception as exc:  # noqa: BLE001 — one bad batch must not stop the sweep
             log.warning("posting batch failed: %s", exc)
             continue
-        if problem or not isinstance(report.get("postings"), list):
-            log.warning("posting batch returned nothing usable: %s", problem or "no list")
-            if problem:
-                _note_browser_problem(problem)
-                if _browser_retry[0] > time.monotonic():
-                    break  # Keep earlier results, and defer unread rows below.
-            continue
         wanted = set(chunk)
-        for entry in report["postings"]:
+        # Only the adapter's explicit, named outcomes charge an attempted member.
+        # A missing member (including after a shared outage) is not such evidence.
+        trusted = isinstance(report, BrowserPostingBatchReport)
+        reported_failures = report.get("posting_failures") if trusted else None
+        if failures is not None and isinstance(reported_failures, dict):
+            for u, reason in reported_failures.items():
+                if u in wanted and isinstance(reason, str) and named_posting_read_failure(reason):
+                    failures[u] = reason
+        if problem:
+            _note_browser_problem(problem)
+        entries = report.get("postings") if isinstance(report, dict) else None
+        # Only the BrowserSkill partial-report shape witnesses completed members
+        # when a later operation failed. Preserve legacy malformed-report behavior.
+        if not isinstance(entries, list) or (problem and not isinstance(reported_failures, dict)):
+            log.warning("posting batch returned nothing usable: %s", problem or "no list")
+            if _browser_retry[0] > time.monotonic():
+                break
+            continue
+        for entry in entries:
             if not isinstance(entry, dict):
                 continue
             u = str(entry.get("url") or "").strip()
@@ -1212,6 +1259,8 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
             observed_url = entry.get("source_url", u)
             if not isinstance(observed_url, str) or not _same_posting_url(u, observed_url):
                 # A reported requested URL does not witness where the browser landed.
+                if trusted and failures is not None:
+                    failures[u] = "Browser posting source changed"
                 continue
             if entry.get("gone") is True or is_removal_notice(text):
                 gone.add(u)
@@ -1220,6 +1269,8 @@ def read_postings(urls: list[str], *, batch: int = 6, kind: str = "jd_sweep",
                 continue
             guarded = _guarded(str(entry.get("title") or ""), text)
             out[u] = guarded if with_meta else guarded["text"]
+        if _browser_retry[0] > time.monotonic():
+            break
     return (out, gone) if with_gone else out
 
 

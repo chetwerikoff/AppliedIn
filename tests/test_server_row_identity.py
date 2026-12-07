@@ -945,6 +945,91 @@ def test_native_applied_key_matches_posting_not_employer_or_seen(env, status):
     assert env.runs == [other["pk"]]
 
 
+@pytest.mark.parametrize(("ats", "url", "native_id"), [
+    ("greenhouse", "https://example-co.com/careers/apply?gh_jid=4242", "4242"),
+    ("greenhouse", "https://example-co.com/careers/jobs/4242", "4242"),
+    ("recruitee", "https://example-co.recruitee.com/o/platform-engineer", "13579"),
+    ("teamtailor", "https://example-co.teamtailor.com/jobs/4242-platform-engineer", None),
+    ("smartrecruiters",
+     "https://api.smartrecruiters.com/v1/companies/example-co/postings/4242", "4242"),
+])
+@pytest.mark.parametrize("status", ["applied", "applied_manual"])
+def test_exact_custom_parsed_native_applied_key_refuses_without_effects(
+        env, ats, url, native_id, status):
+    """Exact feed-source evidence must survive the different manual ATS/key."""
+    import hashlib
+
+    assert server._manual_role_identity(url)["ats"] == "custom"
+    if native_id is None:
+        native_id = hashlib.sha256(url.encode("utf-8")).hexdigest()
+    old = JobRecord(company="Historical Employer", job_id=native_id,
+                    title="Old Display Title", jd_url=url, jd_text=JD_TEXT, ats=ats)
+    assert env.tracking.put_new(old)
+    env.tracking.rows[old.pk].update(status=status, confirmation_id="synthetic")
+    env.reader.page_company = "Employer A"
+    env.reader.page_title = "Platform Engineer"
+    before = deepcopy(env.tracking.rows)
+
+    result = _apply(env, url).json()
+    assert result == {"ok": False, "error": "duplicate_application"}
+    assert env.tracking.rows == before
+    assert not env.reader.calls and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+    assert not env.queue.remove_calls and not env.queue.drop_calls
+    assert env.queue.constructed == 0
+    assert not env.seen_urls
+
+    # An equal native ID (or a copied slug) at another tenant is not proof.
+    other = _apply(env, url.replace("example-co", "other-co")).json()
+    assert other["ok"] and len(env.tracking.rows) == 2
+    assert env.tracking.rows[old.pk] == before[old.pk]
+    assert env.runs == [other["pk"]]
+
+
+@pytest.mark.parametrize(("ats", "url", "bad_id"), [
+    ("greenhouse", "https://example-co.com/careers/apply?gh_jid=4242", "4243"),
+    ("greenhouse", "https://example-co.com/careers/jobs/4243?gh_jid=4242", "4242"),
+    ("teamtailor", "https://example-co.teamtailor.com/jobs/4242-platform-engineer", "4242"),
+])
+def test_exact_native_source_with_conflicting_key_is_ambiguous(env, ats, url, bad_id):
+    old = JobRecord(company="Historical Employer", job_id=bad_id,
+                    title="Old Display Title", jd_url=url, jd_text=JD_TEXT, ats=ats)
+    assert env.tracking.put_new(old)
+    env.tracking.rows[old.pk]["status"] = "applied"
+    before = deepcopy(env.tracking.rows)
+    assert _apply(env, url).json() == {"ok": False, "error": "ambiguous_posting_identity"}
+    assert env.tracking.rows == before
+    assert not env.reader.calls and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls and env.queue.constructed == 0
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_cross_context_same_tail_structured_witness_refuses_without_effects(env, existing):
+    url = "https://careers.example-co.com/careers/jobs/team-a/roles/123456"
+    sibling = url.replace("team-a", "team-b")
+    # Exercise the actual permissive reader comparator, not a mocked decision.
+    assert jd._same_posting_identity(url, sibling)
+    assert (server._manual_role_identity(url)["job_id"]
+            != server._manual_role_identity(sibling)["job_id"])
+    if existing:
+        assert _apply(env, url).json()["ok"]
+    before = deepcopy(env.tracking.rows)
+    effects = (list(env.tracking.guard_calls), list(env.tracking.metadata_calls),
+               list(env.tracking.status_calls), list(env.runs))
+    env.reader.page_url = sibling
+    env.reader.page_company = "Sibling Employer"
+    env.reader.page_title = "Sibling Role"
+    result = _apply(env, url).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert env.tracking.rows == before
+    assert (env.tracking.guard_calls, env.tracking.metadata_calls,
+            env.tracking.status_calls, env.runs) == effects
+    assert not env.queue.remove_calls and not env.queue.drop_calls
+    assert env.queue.constructed == 0
+
+
 def test_seen_only_valid_posting_is_eligible_and_reuses_non_applied_row(env):
     url = "https://boards.greenhouse.io/example-co/jobs/4242"
     env.seen_urls.add(url)

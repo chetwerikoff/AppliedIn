@@ -801,6 +801,45 @@ def _resolve_short_link(url: str) -> str:
     return url
 
 
+def _manual_exact_feed_key(ats: str, job_id: str, url: str) -> bool:
+    """Native feed shapes whose stored URL parses as a custom manual identity.
+
+    Only the identical stored source URL may use this evidence. Feed IDs alone
+    cannot link another host, tenant, path or query to an applied row.
+    """
+    import hashlib
+    import re
+
+    if ats == "greenhouse":
+        from discovery.canonical_job_url import discovery_greenhouse_id
+        from discovery.tenant_pin import _parts
+
+        target = _parts(url)
+        if not target or target.fragment or not re.fullmatch(r"[0-9]+", job_id):
+            return False
+        if target.query:
+            return discovery_greenhouse_id(url, f"https://{target.netloc}") == job_id
+        # A retained feed may instead carry a numeric terminal employer URL.
+        return bool(re.fullmatch(r"/[A-Za-z0-9._~/-]+/" + re.escape(job_id),
+                                 target.path))
+    board = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    slug = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+    if ats == "recruitee":
+        # The offer ID is independent of its human-readable careers slug.
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id)
+                    and re.fullmatch(rf"https://{board}\.recruitee\.com/o/{slug}", url))
+    if ats == "teamtailor":
+        return bool(re.fullmatch(rf"https://{board}\.teamtailor\.com/jobs/{slug}", url)
+                    and job_id == hashlib.sha256(url.encode("utf-8")).hexdigest())
+    if ats == "smartrecruiters":
+        # The feed also stores its API ref, not just the public job-board URL.
+        return bool(re.fullmatch(slug, job_id)
+                    and re.fullmatch(
+                        rf"https://api\.smartrecruiters\.com/v1/companies/{slug}/postings/"
+                        + re.escape(job_id), url))
+    return False
+
+
 def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tuple[dict | None, bool]:
     """Find independently proved posting matches before choosing a storage key."""
     import hashlib
@@ -812,6 +851,7 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
           if identity["company"] and identity["job_id"] else "")
     direct = tracking.get(pk) if pk else None
     matches = {}
+    exact_native_conflict = False
     if identity["ats"] == "linkedin":
         # Preserve the existing single linked-row lookup; an explicit query
         # alias alone is not independent LinkedIn-to-ATS equivalence proof.
@@ -858,7 +898,16 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
             native = (row.get("ats") == previous["ats"]
                       and previous["ats"] not in {"custom", "linkedin"}
                       and job_id == native_id)
-            if canonical or legacy or native:
+            # The feed can retain a provider-native key even when the exact
+            # posting URL is classified as custom by the manual URL grammar.
+            exact_native = False
+            if (stored_url == source_url and previous["ats"] == "custom"
+                    and row.get("ats") in {"greenhouse", "recruitee", "teamtailor",
+                                           "smartrecruiters"}):
+                exact_native = _manual_exact_feed_key(row["ats"], job_id, stored_url)
+                if not exact_native:
+                    exact_native_conflict = True
+            if canonical or legacy or native or exact_native:
                 matches[row["pk"]] = row
         # Multiple storage keys for one proved posting are not uncertainty
         # about whether it was submitted. Never select an eligible twin.
@@ -868,7 +917,7 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
 
     # A direct pk hit without matching stored posting evidence is a conflict,
     # not authority to reuse that row or to declare it an applied duplicate.
-    if (direct and pk not in matches) or len(matches) > 1:
+    if exact_native_conflict or (direct and pk not in matches) or len(matches) > 1:
         return None, True
     return next(iter(matches.values()), None), False
 
@@ -892,6 +941,23 @@ def _manual_posting_identity(url: str) -> tuple[str, str]:
         html, effective = read
         if not jd._same_posting_url(url, effective):
             return "", ""
+        source_identity = _manual_role_identity(url)
+        if not source_identity:
+            return "", ""
+
+        def same_witness(value: object) -> bool:
+            if not isinstance(value, str) or not jd._same_posting_identity(url, value):
+                return False
+            witness = _manual_role_identity(value)
+            # The reader's generic slug rewrite can hide a different middle
+            # path context. Require the intake grammar's independent identity
+            # too, rather than using matching tail segments as authority.
+            return bool(witness
+                        and witness["ats"] == source_identity["ats"]
+                        and witness["job_id"] == source_identity["job_id"]
+                        and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
+                             or witness["linkedin_id"] == source_identity["linkedin_id"]))
+
         parser = jd._JobHTMLIdentity()
         parser.feed(html)
         parser.close()
@@ -915,9 +981,7 @@ def _manual_posting_identity(url: str) -> tuple[str, str]:
                     page = page.get("@id") or page.get("url")
                 witnesses = [value for value in (item.get("url"), page)
                              if value is not None and value != ""]
-                if witnesses and all(isinstance(value, str)
-                                     and jd._same_posting_identity(url, value)
-                                     for value in witnesses):
+                if witnesses and all(same_witness(value) for value in witnesses):
                     matches.append(item)
         if len(matches) != 1:
             return "", ""

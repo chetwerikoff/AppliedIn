@@ -329,7 +329,8 @@ def test_startup_recovers_explicit_work_without_starting_apply_worker(monkeypatc
                           ("held", Status.SUBMITTING), ("tailoring", Status.TAILORING),
                           ("deferred", Status.FOUND)]:
         job = JobRecord(company="example-co", job_id=ident, title="Synthetic role",
-                        jd_url="https://example.invalid/" + ident)
+                        jd_url="https://example.invalid/" + ident,
+                        jd_text=f"Synthetic job description for {ident}.")
         assert tracking.put_new(job, status=status)
     tracking.set_status("example-co#flat", Status.TAILORED, apply_requested_at="synthetic")
     tracking.set_status("example-co#deferred", Status.FOUND,

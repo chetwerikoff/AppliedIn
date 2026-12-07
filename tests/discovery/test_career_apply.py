@@ -27,12 +27,10 @@ def test_apply_request_is_durable_before_evaluation_can_start(board):
     assert stores.tracking.get("acme#two") is None
 
 
-def test_manual_apply_queues_only_the_selected_job_and_it_runs_while_paused(board, monkeypatch):
-    # An owner's pause stops automatic applying, not the roles they pressed Apply
-    # on: those always ran through it. The worker may start exactly that role
-    # and nothing else waiting at the same company.
+def test_manual_apply_queues_only_the_selected_job_without_dispatch(board, monkeypatch):
+    # Selection retains the exact request for explicit processing. No daemon
+    # worker may lease it or start another role at the same company.
     from agent import run
-    from daemon import paused_dispatchable
 
     stores, rows = board
     result = co.prepare([rows[0]["id"]], apply_requested=True)
@@ -46,23 +44,46 @@ def test_manual_apply_queues_only_the_selected_job_and_it_runs_while_paused(boar
         return {"result": "prepared"}
 
     monkeypatch.setattr(run, "run_job", tailor)
+    dispatch = Mock()
+    monkeypatch.setattr(run, "run_queued", dispatch)
     career_apply.run_selected([pk], stores)
-    item = paused_dispatchable(queue, reason="")
-    assert item["pk"] == pk
+    pending = {item["pk"]: item for item in queue.pending()}
+    assert set(pending) == {pk, "acme#unselected"}
+    assert pending[pk]["requested"] is True
+    assert pending["acme#unselected"]["requested"] is False
     assert stores.tracking.get(pk)["gate_reason"] == ""  # not waiting on a question
-    queue.done(item)
-    assert paused_dispatchable(queue, reason="") is None  # the unselected role waits
+    assert not queue.in_flight() and not queue.flushing()
+    dispatch.assert_not_called()
 
 
 def test_a_system_pause_holds_even_requested_roles(board, monkeypatch):
-    # A disconnected extension or signed-out CLI fails every attempt the same
-    # way; the pause it sets must hold until a person fixes it.
-    stores, rows = board
+    # A non-releasable system pause stays held on the surviving heartbeat;
+    # a queued request is not autonomous dispatch authority.
+    import threading
+
+    import daemon
+    from agent import run
+    from core import flags
+
+    stores, _ = board
     queue = ApplyQueue(stores.tracking.r)
     queue.put("acme#one", "Acme", requested=True)
-    from daemon import paused_dispatchable
-
-    assert paused_dispatchable(queue, reason="the Claude browser extension is disconnected") is None
+    monkeypatch.setattr(flags, "_redis", lambda: stores.tracking.r)
+    monkeypatch.setattr(flags, "paused", lambda: flags.get_flag("paused") == "yes")
+    assert flags.auto_pause(releasable=False)
+    dispatch = Mock()
+    monkeypatch.setattr(run, "run_queued", dispatch)
+    lease = Mock(side_effect=AssertionError("heartbeat must never lease application work"))
+    monkeypatch.setattr(ApplyQueue, "next", lease)
+    stop = threading.Event()
+    monkeypatch.setattr(daemon.time, "sleep", lambda seconds: stop.set())
+    daemon._heartbeat_loop(stop, stores)
+    assert flags.paused()
+    assert flags.get_flag("paused_reason") == flags.DISCONNECT_PAUSE_REASON
+    assert [item["pk"] for item in queue.pending()] == ["acme#one"]
+    assert not queue.in_flight()
+    lease.assert_not_called()
+    dispatch.assert_not_called()
 
 
 def test_a_browser_fault_keeps_the_owners_apply(board, monkeypatch):

@@ -1137,9 +1137,14 @@ def test_ordinary_python_module_daemon_still_enters_workers_and_server(tmp_path)
         stub_run.release_claim = lambda pk, stores: None
         sys.modules["agent.run"] = stub_run
 
+        # The ordinary startup now resets stale leases and folds flat ingress
+        # before creating worker threads. Supply only in-memory storage.
+        import fakeredis
         stores = SimpleNamespace(
             queue=SimpleNamespace(drain=lambda *_a, **_kw: []),
-            tracking=SimpleNamespace(all=lambda: []))
+            apply_queue="synthetic",
+            tracking=SimpleNamespace(all=lambda: [],
+                                     r=fakeredis.FakeRedis(decode_responses=True)))
         previous_import = builtins.__import__
         class FakeThread:
             def __init__(self, *args, **kwargs):
@@ -1178,9 +1183,9 @@ def test_ordinary_python_module_daemon_still_enters_workers_and_server(tmp_path)
     server_lines = [line for line in result.stdout.splitlines()
                     if line.startswith("ORDINARY_SERVER:")]
     assert server_lines == [f"ORDINARY_SERVER:{synthetic_port}"]
-    assert result.stdout.count("ORDINARY_THREAD:") == 4
+    assert result.stdout.count("ORDINARY_THREAD:") == 3
     assert "ORDINARY_THREAD:evaluate" in result.stdout
-    assert "ORDINARY_THREAD:apply" in result.stdout
+    assert "ORDINARY_THREAD:apply" not in result.stdout
     assert "ORDINARY_THREAD:heartbeat" in result.stdout
     assert "ORDINARY_THREAD:daemon-shutdown-watchdog" in result.stdout
     assert "ORDINARY_THREAD:discovery" not in result.stdout

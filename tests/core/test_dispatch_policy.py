@@ -143,7 +143,8 @@ def test_company_drain_folds_flat_work_and_stops_with_lease_released(monkeypatch
     for company, ident in [("example-co", "first"), ("example-co", "second"),
                            ("other-co", "other"), ("example-co", "held")]:
         job = JobRecord(company=company, job_id=ident, title="Synthetic role",
-                        jd_url="https://example.invalid/" + ident)
+                        jd_url="https://example.invalid/" + ident,
+                        jd_text=f"Synthetic job description for {ident}.")
         assert tracking.put_new(job, status=Status.TAILORED)
     tracking.set_status("example-co#first", Status.TAILORED,
                         apply_requested_at="synthetic")

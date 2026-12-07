@@ -868,14 +868,14 @@ async def _read(session: Session, url: str) -> dict:
     if not isinstance(observed, str) or not _same_posting_url(url, observed):
         raise Unavailable("BrowserSkill operation unavailable: posting source changed")
     text = str(page.get("description") or page.get("text") or "").strip()
-    if page.get("truncated") and not page.get("description"):
-        raise Unavailable("BrowserSkill operation unavailable: posting text was truncated")
     empty_workday = ('myworkdayjobs.com' in (urlsplit(url).hostname or '')
                      and '/job/' in urlsplit(url).path
                      and not str(page.get('description') or '').strip())
-    if empty_workday and not is_removal_notice(text):
+    if empty_workday and (page.get("truncated") or not is_removal_notice(text)):
         # A shell can include incidental removal words or exceed the length guard.
         raise Unavailable("BrowserSkill operation unavailable: Workday JD container is empty")
+    if page.get("truncated") and not page.get("description"):
+        raise Unavailable("BrowserSkill operation unavailable: posting text was truncated")
     if _GONE.search(text[:1200]) or (empty_workday and is_removal_notice(text)):
         return {"url": url, "source_url": observed,
                 "title": page.get("title", ""), "description": "", "gone": True}
@@ -935,7 +935,7 @@ async def run_task(task: str, *, report_key: str, model: str = "", timeout_s: in
     except (Unavailable, TimeoutError, ValueError, OSError) as exc:
         if isinstance(exc, Unavailable) and exc.page_read_race:
             # Fixed sanitized category, not an arbitrary CLI error string.
-            return {}, "BrowserSkill posting observation changed; retry this posting"
+            return partial_report(), "BrowserSkill posting observation changed; retry this posting"
         return partial_report(), str(exc) or "BrowserSkill operation unavailable: timed out"
 
 

@@ -979,7 +979,8 @@ async def _jd_meta(row: dict, *, yielding: bool = True,
     local["source_kind"] = ""
     need_source = "source_html_unavailable" in old.get("reasons", [])
     retry_read = bool(row.get("jd_read_attempts") or row.get("jd_read_retry_at")
-                      or row.get("fail_kind") in {"no_jd", "jd_reader_exhausted"})
+                      or row.get("fail_kind") in {
+                          "no_jd", "jd_reader_exhausted", "posting_reader_unavailable"})
     if not url:
         if retry_read:
             raise _jd.PostingReadUnavailable("Original posting URL unavailable for fresh read")
@@ -1217,8 +1218,7 @@ def _watchlist_browser_companies() -> set[str]:
 def prefetch_browser_jds(rows: list[dict], stores: Any) -> int:
     """Fill only persisted, presently eligible browser FOUND rows.
 
-    Results are conditional against the pre-batch reader witness; neither a
-    status-only check nor a fresh post-batch GET can license a stale batch.
+    Admit under the same claim and conditional reader generation as run_job.
     Missing results do not imply gone or consume a per-pk reader attempt.
     """
     from tools import jd as _jd
@@ -1348,8 +1348,15 @@ def _settle_prefetched_posting(pk: str, observed: dict, url: str,
             return False, False
         observed = updated
         patch = {"status": Status.FOUND, "jd_read_attempts": 0,
-                 "jd_read_retry_at": None, "jd_read_error": ""}
-    committed, _ = _reader_patch(pk, observed, stores, patch)
+                 "jd_read_retry_at": None, "jd_read_error": "",
+                 **({"fail_kind": "", "fail_reason": "", "error": ""}
+                    if observed.get("fail_kind") in {
+                        "no_jd", "jd_reader_exhausted", "posting_reader_unavailable"} else {})}
+    try:
+        committed, _ = _reader_patch(pk, observed, stores, patch)
+    except Exception as exc:
+        _reader_storage_error(pk, stores, observed, exc)
+        return False, False
     return committed and url not in gone, committed and url in gone
 
 

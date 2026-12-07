@@ -267,9 +267,12 @@ def test_prefetch_loses_both_old_fill_and_gone_to_new_found_generation(monkeypat
 
         monkeypatch.setattr(run, "_jd_meta", unavailable)
 
-        def delayed_batch(urls, *, with_gone, with_meta=False):
-            # Actual runner wins a full FOUND -> TAILORING -> FOUND cycle.
-            assert run.run_job(pk, stores)["result"] == "deferred"
+        def delayed_batch(urls, *, with_gone, with_meta=False, failures=None):
+            # The batch owns admission. A manual newer generation can still
+            # supersede it, but a competing evaluator cannot perform a read.
+            assert run.run_job(pk, stores)["result"] == "already_done"
+            tracking.set_status(pk, Status.FOUND, jd_read_attempts=1,
+                                jd_read_revision=2, jd_read_retry_at="2030-01-01T00:00:00+00:00")
             if outcome == "fill":
                 return {url: GOOD}, set()
             return {}, {url}
@@ -352,7 +355,9 @@ def test_historical_relative_batch_echo_got_or_gone_never_writes_original_row(
         monkeypatch.setattr(jd, "read_postings", observed)
         assert prefetch_browser_jds([deepcopy(original)], stores) == 0
         assert calls == [target]
-        assert stores.tracking.rows[original["pk"]] == original
+        assert stores.tracking.rows[original["pk"]] == {
+            **original, "jd_read_revision": 7,
+        }
 
 
 def test_historical_relative_browser_cas_race_never_closes_a_new_generation(
@@ -381,13 +386,14 @@ def test_historical_relative_browser_cas_race_never_closes_a_new_generation(
 
     def delayed(urls, **kwargs):
         assert urls == [url]
-        stores.tracking.rows[original["pk"]]["jd_read_revision"] = 9
+        stores.tracking.rows[original["pk"]].update(
+            status="found", jd_read_revision=10)
         return {}, {url}
 
     monkeypatch.setattr(jd, "read_postings", delayed)
     assert prefetch_browser_jds([deepcopy(original)], stores) == 0
     assert stores.tracking.rows[original["pk"]] == {
-        **original, "jd_read_revision": 9,
+        **original, "jd_read_revision": 10,
     }
 
 
@@ -577,4 +583,133 @@ def test_prefetch_never_settles_deferred_verified_row_from_browser_echo(
                         lambda urls, **kw: (
                             ({}, {url}) if gone else ({url: echo}, set())))
     assert prefetch_browser_jds([dict(original)], stores) == 0
-    assert stores.tracking.get(original["pk"]) == original
+    assert stores.tracking.get(original["pk"]) == {
+        **original, "jd_read_revision": 4,
+    }
+
+
+@pytest.mark.parametrize("failure", ["source", "observation"])
+def test_named_batch_member_exhausts_once_across_overlapping_admission(monkeypatch, failure):
+    from datetime import UTC, datetime, timedelta
+    from agent import run
+    from tools import browser_skill as bsk
+
+    url = "https://jobs.example.test/postings/42"
+    pk = "example-co#42"
+    original = {"pk": pk, "company": "example-co", "job_id": "42",
+                "status": "found", "jd_url": url, "jd_text": ""}
+    stores = _Stores([original])  # no Redis claim: conditional admission must suffice
+    calls = []
+    clock = [datetime(2030, 1, 1, tzinfo=UTC)]
+
+    class Session:
+        def __init__(self, kind):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def navigate(self, target):
+            calls.append(target)
+            if failure == "observation":
+                exc = bsk.Unavailable("synthetic no-effect race")
+                exc.page_read_race = True
+                raise exc
+            return {"url": "https://jobs.example.test/postings/other",
+                    "description": GOOD}
+
+    monkeypatch.setattr(bsk, "Session", Session)
+    monkeypatch.setattr(jd, "_browser_retry", (0, ""))
+    monkeypatch.setattr(jd, "available", lambda: (True, ""))
+    monkeypatch.setattr(run, "_browser_companies", lambda: {"example-co"})
+    monkeypatch.setattr(run, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr("core.events.emit", lambda *a, **kw: None)
+    monkeypatch.setattr(run, "_jd_meta",
+                        lambda *a, **kw: pytest.fail("competing single reader admitted"))
+    monkeypatch.setattr(run, "_session_service",
+                        lambda: pytest.fail("no preparation"))
+    monkeypatch.setattr(run, "_enqueue_apply",
+                        lambda *a, **kw: pytest.fail("no queue"))
+
+    async def through_adapter(task, **kwargs):
+        return await bsk.run_task(task, **kwargs)
+
+    monkeypatch.setattr(jd, "run_task", through_adapter)
+    real_read = jd.read_postings
+
+    def interleaved(urls, **kwargs):
+        assert urls == [url]
+        assert run.run_job(pk, stores)["result"] == "already_done"
+        assert prefetch_browser_jds([original], stores) == 0
+        return real_read(urls, **kwargs)
+
+    monkeypatch.setattr(jd, "read_postings", interleaved)
+    for attempt in range(1, 4):
+        assert prefetch_browser_jds([original, original], stores) == 0
+        row = stores.tracking.get(pk)
+        assert row["jd_read_attempts"] == attempt
+        assert row["status"] == ("error" if attempt == 3 else "found")
+        assert len(calls) == attempt
+        assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+        if attempt < 3:
+            assert row["jd_read_retry_at"] == (
+                clock[0] + timedelta(seconds=60 if attempt == 1 else 300)).isoformat()
+        else:
+            assert row["fail_kind"] == "posting_reader_unavailable"
+            assert row["jd_read_retry_at"] is None
+        clock[0] += timedelta(seconds=300)
+    assert prefetch_browser_jds([original], stores) == 0
+    assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+    assert calls == [url] * 3
+
+
+def test_named_batch_member_survives_later_shared_outage_without_charging_omissions(monkeypatch):
+    from agent import run
+    from tools import browser_skill as bsk
+
+    urls = [f"https://jobs.example.test/postings/{i}" for i in range(4)]
+    rows = [{"pk": f"example-co#{i}", "company": "example-co", "job_id": str(i),
+             "jd_url": url, "jd_text": "", "status": "found"}
+            for i, url in enumerate(urls)]
+    stores = _Stores(rows)
+    visited = []
+
+    class Session:
+        def __init__(self, kind):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def navigate(self, url):
+            visited.append(url)
+            if url == urls[0]:
+                return {"url": "https://jobs.example.test/postings/other",
+                        "description": GOOD}
+            if url == urls[2]:
+                raise bsk.Unavailable("BrowserSkill unavailable: daemon disconnected")
+            return {"url": url, "description": GOOD}
+
+    monkeypatch.setattr(bsk, "Session", Session)
+    monkeypatch.setattr(jd, "available", lambda: (True, ""))
+    monkeypatch.setattr(jd, "_browser_retry", (0, ""))
+    monkeypatch.setattr(jd, "run_task", bsk.run_task)
+    monkeypatch.setattr(run, "_browser_companies", lambda: {"example-co"})
+    monkeypatch.setattr("core.events.emit", lambda *a, **kw: None)
+
+    assert prefetch_browser_jds(rows, stores) == 1
+    assert visited == urls[:3]
+    assert stores.tracking.get(rows[0]["pk"])["jd_read_attempts"] == 1
+    assert stores.tracking.get(rows[1]["pk"])["jd_text"] == GOOD.strip()
+    for row in rows[2:]:
+        current = stores.tracking.get(row["pk"])
+        assert current["status"] == "found"
+        assert not current.get("jd_read_attempts")
+        assert not current.get("jd_read_retry_at")
+    assert jd._browser_retry[0] > jd.time.monotonic()

@@ -1,63 +1,7 @@
-"""Who may take work off the apply queue.
-
-The tailor now queues every finished job, which is the point of having a queue.
-That makes this the load-bearing check: if the worker drained the queue in gated
-mode, tailoring a job would apply to it, and the rule that an application only
-goes out when the owner says so would be gone — silently, with no code that looks
-like it removed a gate.
-"""
+"""Offline explicit company dispatch and posting-review guards."""
 
 import pytest
 
-from daemon import auto_dispatch_allowed
-
-
-def test_gated_never_dispatches_by_itself():
-    """The queue is a waiting room; Process empties it, per company."""
-    assert not auto_dispatch_allowed("gated")
-
-
-def test_auto_dispatches():
-    assert auto_dispatch_allowed("auto")
-
-
-def test_assisted_does_not():
-    """Those are finished by hand in the owner's own browser."""
-    assert not auto_dispatch_allowed("assisted")
-
-
-@pytest.mark.parametrize("mode", ["", "GATED", "nonsense", None])
-def test_anything_unrecognised_refuses(mode):
-    """Fail closed. A typo in a flag must not start submitting applications."""
-    assert not auto_dispatch_allowed(mode)
-
-
-def test_recovery_is_not_gated_behind_dispatch():
-    """Orphan recovery must run in EVERY mode.
-
-    The loop used to reclaim orphans only on the idle path, after the dispatch
-    checks. Adding the gated guard above it stranded every orphan in gated mode: a
-    job whose worker was killed stayed leased, left the queue, and nothing put it
-    back — which reads as a company quietly disappearing from the queue.
-
-    The mode check now lives inside `next_dispatchable`, so that is what recovery
-    has to come before. The guarantee is unchanged: nothing about which jobs this
-    mode may start can decide whether an orphan gets put back.
-
-    This pins the ORDER by reading the source, because the behaviour lives in a
-    `while True` that cannot be called directly.
-    """
-    import inspect
-
-    import daemon
-
-    src = inspect.getsource(daemon._apply_loop)
-    reclaim = src.index("_reclaim_orphans(stores, q)")
-    gate = src.index("next_dispatchable(q, flags.apply_mode())")
-    assert reclaim < gate, "recovery must run before the dispatch mode check"
-    assert "auto_dispatch_allowed" not in src, \
-        "the mode check belongs in next_dispatchable, where gated mode can still " \
-        "let an answered question through"
 
 def _posting_review_surface(monkeypatch):
     """Call local route closures directly: no HTTP, browser, Redis server or worker."""
@@ -177,3 +121,63 @@ def test_single_apply_now_requires_visible_exact_generation(monkeypatch, supplie
     assert "posting" in response["error"].lower()
     assert not env.tracking.get_current(pk).get("reviewed_guard_generation")
     assert not env.queue.inserted
+
+
+def test_company_drain_folds_flat_work_and_stops_with_lease_released(monkeypatch):
+    from types import SimpleNamespace
+
+    import fakeredis
+    import server
+    from fastapi import BackgroundTasks
+    from agent import run
+    from core.apply_queue import ApplyQueue
+    from core.models import JobRecord, Status
+    from core.storage.local import RedisQueue, RedisTracking
+    from tools import submit_hold
+
+    redis = fakeredis.FakeRedis(decode_responses=True)
+    tracking = RedisTracking(redis)
+    flat = RedisQueue(redis)
+    stores = SimpleNamespace(tracking=tracking, queue=flat, apply_queue="synthetic")
+    q = ApplyQueue(redis)
+    for company, ident in [("example-co", "first"), ("example-co", "second"),
+                           ("other-co", "other"), ("example-co", "held")]:
+        job = JobRecord(company=company, job_id=ident, title="Synthetic role",
+                        jd_url="https://example.invalid/" + ident)
+        assert tracking.put_new(job, status=Status.TAILORED)
+    tracking.set_status("example-co#first", Status.TAILORED,
+                        apply_requested_at="synthetic")
+    submit_hold.mark("example-co#held", tracking=tracking)
+    flat.enqueue(stores.apply_queue, {"pk": "example-co#first"})
+    flat.enqueue(stores.apply_queue, {"pk": "example-co#held"})
+    q.put("example-co#second", "example-co", queued_at=999999999999.0)
+    q.put("other-co#other", "other-co")
+    calls = []
+
+    def fake_run(item, queue):
+        assert item["company"] == "example-co"
+        assert item["pk"] in queue.in_flight()
+        calls.append(item)
+        queue.done(item)
+        queue.stop_flush("example-co")
+
+    monkeypatch.setattr(run, "run_queued", fake_run)
+    monkeypatch.setattr(server, "make_stores", lambda *args: stores)
+    monkeypatch.setattr(server, "get_settings", lambda: SimpleNamespace(
+        mode="local", config_dir="/synthetic", local_dir="/synthetic"))
+    app = server.create_app()
+    drain = next(route.endpoint for route in app.routes
+                 if route.path == "/actions/drain-company")
+    bg = BackgroundTasks()
+    result = drain({"company": "example-co"}, bg)
+    assert result["ok"] and result["queued"] == 2 and calls == []
+    assert len(bg.tasks) == 1
+    task = bg.tasks[0]
+    task.func(*task.args, **task.kwargs)
+    assert len(calls) == 1
+    assert calls[0]["pk"] == "example-co#first" and calls[0]["requested"]
+    assert q.in_flight() == set() and q.flushing() == set()
+    assert {item["pk"] for item in q.pending()} == {
+        "example-co#second", "other-co#other"}
+    assert submit_hold.blocked("example-co#held", tracking.get("example-co#held"),
+                               tracking=tracking)

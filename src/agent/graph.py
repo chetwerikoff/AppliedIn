@@ -44,7 +44,8 @@ def _model(agent: str = "") -> LiteLlm:
     # APPLIEDIN_ADK_MODEL is a blanket override for every agent; otherwise each
     # agent uses its own model (agent_model) so you can mix & match.
     model = os.environ.get("APPLIEDIN_ADK_MODEL") or get_settings().agent_model(agent)
-    return LiteLlm(model=model)
+    cls = _PreparationModel if agent in {"scorer", "tailor", "critic"} else LiteLlm
+    return cls(model=model)
 
 
 def save_tailored_resume(tailored_latex: str, tool_context: ToolContext) -> dict:
@@ -400,7 +401,28 @@ class ScorerInvalidOutput(Exception):
 
 
 class ScorerModelError(RuntimeError):
-    """The scorer model/transport failed; unlike bad content this is an error."""
+    """A preparation model invocation failed, rather than returning bad content."""
+
+
+class _PreparationModel(LiteLlm):
+    """Classify at the provider stream, not around agent callbacks or tools."""
+
+    async def _provider_responses(self, llm_request, stream=False):
+        async with aclosing(super().generate_content_async(llm_request, stream=stream)) as responses:
+            async for response in responses:
+                yield response
+
+    async def generate_content_async(self, llm_request, stream=False):
+        try:
+            async with aclosing(self._provider_responses(llm_request, stream=stream)) as responses:
+                async for response in responses:
+                    if response.error_code:
+                        raise ScorerModelError("Preparation model reported an error.")
+                    yield response
+        except ScorerModelError:
+            raise
+        except Exception as exc:
+            raise ScorerModelError("Preparation model invocation failed.") from exc
 
 
 class _ScorerBadContent(Exception):
@@ -575,12 +597,6 @@ class _SafeScorer(LlmAgent):
                 except ScorerModelError:
                     log.warning("scorer_output_rejected class=model_error")
                     raise
-                except Exception as exc:
-                    log.warning("scorer_output_rejected class=model_error")
-                    # Never turn a provider/transport failure into bad content.
-                    raise ScorerModelError(
-                        "The scorer invocation failed; no score was accepted."
-                    ) from exc
                 finally:
                     _SCORER_REASK.reset(reask_token)
             raise ScorerInvalidOutput(

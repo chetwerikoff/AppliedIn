@@ -20,6 +20,7 @@ Three guards, in the order they fire:
 from __future__ import annotations
 
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -573,6 +574,12 @@ def test_manual_apply_role_readability_without_worker_private_import(
 
     monkeypatch.setattr(jd, "fetch_jd_meta", reader)
     url = "https://jobs.ashbyhq.com/example-co/role-123"
+    posting = {"@type": "JobPosting", "url": url, "title": "Test Engineer",
+               "hiringOrganization": {"name": "example-co"}}
+    page = ('<script type="application/ld+json">' + json.dumps(posting)
+            + "</script><article>" + good_text + "</article>")
+    monkeypatch.setattr(jd, "_get",
+                        lambda address, headers: (page, url) if address == url else None)
     with TestClient(server.create_app()) as client:
         deferred = client.post("/actions/apply-role", json={"url": url})
         assert deferred.status_code == 200

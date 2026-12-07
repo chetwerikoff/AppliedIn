@@ -126,7 +126,9 @@ def test_funded_general_route_default_off_and_no_relevance_exception(tmp_path):
 
 def test_funded_real_apply_role_post_retains_normal_tracking_and_custom_lane(tmp_path, monkeypatch):
     """An in-process fake POST, not a live application or browser/SMTP call."""
+    import json
     import sys
+    from copy import deepcopy
     from types import ModuleType
     from fastapi.testclient import TestClient
     import fakeredis
@@ -153,6 +155,17 @@ def test_funded_real_apply_role_post_retains_normal_tracking_and_custom_lane(tmp
     monkeypatch.setitem(sys.modules, "core.events", events)
 
     title = ["General Application"]
+    employer = ["Example Co"]
+    form_only = [False]
+    def page(url, headers):
+        posting = {"@type": "JobPosting", "url": url, "title": title[0],
+                   "hiringOrganization": {"name": employer[0]}}
+        structured = ("" if form_only[0] else
+                      '<script type="application/ld+json">' + json.dumps(posting) + "</script>")
+        return ('<meta property="og:site_name" content="Unrelated Parent Brand">'
+                '<h1>Application Form</h1>' + structured, url)
+    monkeypatch.setattr(jd, "_get", page)
+
     def reader(url):
         text = ("This is a synthetic official employer posting. "
                 "Submit your CV through this official form. ") * 8
@@ -173,6 +186,7 @@ def test_funded_real_apply_role_post_retains_normal_tracking_and_custom_lane(tmp
         persisted = tracking.get(supported["pk"])
         assert persisted["company"] == "Example Co"
         assert persisted["ats"] == "ashby"
+        assert persisted["title"] == supported["title"] == "General Application"
         assert persisted["discovery_source"] == "funded_no_opening"
         assert calls == [supported["pk"]]  # only the existing scorer/prepare workflow
 
@@ -182,15 +196,38 @@ def test_funded_real_apply_role_post_retains_normal_tracking_and_custom_lane(tmp
         custom_row = tracking.get(official_form["pk"])
         assert custom_row["ats"] == "custom"
         assert custom_row["company"] == "Example Co"
+        assert custom_row["title"] == official_form["title"] == "Talent Pool"
         assert custom_row["discovery_source"] == "funded_no_opening"
 
-        before = len(tracking.all())
+        before = deepcopy({row["pk"]: row for row in tracking.all()})
         forged = post(client, "https://jobs.ashbyhq.com/other-co/general-123")
         assert not forged["ok"] and forged["error"] == "funded_application_employer_mismatch"
         title[0] = "Senior Software Engineer"
         irrelevant = post(client, "https://jobs.ashbyhq.com/example-co/engineering-123")
         assert not irrelevant["ok"] and irrelevant["error"] == "funded_general_posting_not_proven"
-        assert len(tracking.all()) == before
+        title[0] = "General Application"
+        employer[0] = "Unrelated Employer"
+        mismatch = post(client, "https://jobs.ashbyhq.com/example-co/other-123")
+        assert mismatch == {"ok": False, "error": "funded_application_employer_mismatch"}
+        employer[0] = ""
+        for url in ("https://jobs.ashbyhq.com/example-co/general-123",
+                    "https://jobs.ashbyhq.com/example-co/missing-123"):
+            assert post(client, url) == {"ok": False, "error": "posting_identity_unresolved"}
+        employer[0] = "Example Co"
+        form_only[0] = True
+        assert post(client, "https://example-co.com/careers/cv") == {
+            "ok": False, "error": "posting_identity_unresolved"}
+        form_only[0] = False
+        title[0] = ""
+        assert post(client, "https://example-co.com/careers/new-cv") == {
+            "ok": False, "error": "posting_identity_unresolved"}
+        title[0] = "Talent Pool"
+        unsupported = post(client, "https://other-co.example/careers/cv")
+        assert unsupported == {"ok": False, "error": "funded_official_custom_cv_form_unverified"}
+        settings.outreach_application_handoff_enabled = False
+        held = post(client, "https://jobs.ashbyhq.com/example-co/new-general-123")
+        assert held == {"ok": False, "error": "funded_application_handoff_off"}
+        assert {row["pk"]: row for row in tracking.all()} == before
         assert calls == [supported["pk"], official_form["pk"]]
 
 

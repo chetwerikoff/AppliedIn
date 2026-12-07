@@ -801,24 +801,60 @@ def _resolve_short_link(url: str) -> str:
     return url
 
 
-def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tuple[dict | None, bool]:
-    """Prefer canonical pks; recover historic rows using stored URL/hash proof.
+def _manual_exact_feed_key(ats: str, job_id: str, url: str) -> bool:
+    """Native feed shapes whose stored URL parses as a custom manual identity.
 
-    A LinkedIn query parameter is not proof that two distinct ATS postings
-    are the same. Cross-ATS merges must not be driven by that parameter.
+    Only the identical stored source URL may use this evidence. Feed IDs alone
+    cannot link another host, tenant, path or query to an applied row.
     """
     import hashlib
+    import re
+
+    if ats == "greenhouse":
+        from discovery.canonical_job_url import discovery_greenhouse_id
+        from discovery.tenant_pin import _parts
+
+        target = _parts(url)
+        if not target or target.fragment or not re.fullmatch(r"[0-9]+", job_id):
+            return False
+        if target.query:
+            return discovery_greenhouse_id(url, f"https://{target.netloc}") == job_id
+        # A retained feed may instead carry a numeric terminal employer URL.
+        return bool(re.fullmatch(r"/[A-Za-z0-9._~/-]+/" + re.escape(job_id),
+                                 target.path))
+    board = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    slug = r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}"
+    if ats == "recruitee":
+        # The offer ID is independent of its human-readable careers slug.
+        return bool(re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id)
+                    and re.fullmatch(rf"https://{board}\.recruitee\.com/o/{slug}", url))
+    if ats == "teamtailor":
+        return bool(re.fullmatch(rf"https://{board}\.teamtailor\.com/jobs/{slug}", url)
+                    and job_id == hashlib.sha256(url.encode("utf-8")).hexdigest())
+    if ats == "smartrecruiters":
+        # The feed also stores its API ref, not just the public job-board URL.
+        return bool(re.fullmatch(slug, job_id)
+                    and re.fullmatch(
+                        rf"https://api\.smartrecruiters\.com/v1/companies/{slug}/postings/"
+                        + re.escape(job_id), url))
+    return False
+
+
+def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tuple[dict | None, bool]:
+    """Find independently proved posting matches before choosing a storage key."""
+    import hashlib
+    from urllib.parse import urlsplit
     from core.ids import make_pk
+    from tools.browser_apply import _APPLIED_STATUSES
 
     pk = (make_pk(identity["company"], identity["job_id"])
           if identity["company"] and identity["job_id"] else "")
     direct = tracking.get(pk) if pk else None
-    matches = {pk: direct} if direct else {}
-
+    matches = {}
+    exact_native_conflict = False
     if identity["ats"] == "linkedin":
-        # Preserve the already-supported single linked-row lookup, while
-        # requiring its ATS identity and source verification to be intact.
-        # This is not independent LinkedIn-to-ATS equivalence evidence.
+        # Preserve the existing single linked-row lookup; an explicit query
+        # alias alone is not independent LinkedIn-to-ATS equivalence proof.
         linkedin_id = identity["linkedin_id"]
         for row in tracking.all():
             if not isinstance(row, dict) or not row.get("jd_url"):
@@ -834,41 +870,139 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
                 continue
             matches[row["pk"]] = row
     elif source_url:
-        # Canonical historical rows can have a different employer hint in
-        # their pk. Confirm URL-derived posting identity before any new pk.
+        # Seen membership cannot prove submission or identify a current pk.
+        # Resolve stored URLs independently of the new employer's storage key.
         for row in tracking.all():
-            if (not isinstance(row, dict) or row.get("ats") != identity["ats"]
-                    or row.get("job_id") != identity["job_id"]
-                    or not row.get("jd_url") or not row.get("company")
-                    or row.get("pk") != make_pk(row["company"], row["job_id"])):
+            if not isinstance(row, dict):
                 continue
-            previous = _manual_role_identity(row["jd_url"])
-            if (previous and previous["ats"] == identity["ats"]
-                    and previous["job_id"] == identity["job_id"]):
-                matches[row["pk"]] = row
-        # Pre-#372 apply-role hashed the entire *stored* source URL. Prove
-        # that historic URL/hash pair before comparing parsed ATS posting IDs:
-        # decorative query/slash differences must not evade a protected row.
-        for row in tracking.all():
-            if (not isinstance(row, dict) or row.get("ats") != "custom"
-                    or not isinstance(row.get("jd_url"), str) or not row["jd_url"]
-                    or not isinstance(row.get("job_id"), str)
-                    or not isinstance(row.get("company"), str) or not row["company"]
-                    or row["job_id"] != hashlib.sha1(
-                        row["jd_url"].encode()).hexdigest()[:12]
-                    or row.get("pk") != make_pk(row["company"], row["job_id"])):
+            stored_url, job_id, company = (row.get("jd_url"), row.get("job_id"),
+                                           row.get("company"))
+            if (not isinstance(stored_url, str) or not stored_url
+                    or not isinstance(job_id, str) or not job_id
+                    or not isinstance(company, str) or not company
+                    or row.get("pk") != make_pk(company, job_id)):
                 continue
-            previous = _manual_role_identity(row["jd_url"])
-            # The canonical job_id includes vendor, tenant, context and posting.
-            # No rewrite of the old pk, job_id, company or source is warranted.
+            previous = _manual_role_identity(stored_url)
             if (not previous or previous["ats"] != identity["ats"]
                     or previous["job_id"] != identity["job_id"]):
                 continue
-            matches[row["pk"]] = row
+            canonical = (row.get("ats") == previous["ats"]
+                         and job_id == previous["job_id"])
+            legacy = (row.get("ats") == "custom"
+                      and job_id == hashlib.sha1(stored_url.encode()).hexdigest()[:12])
+            # Discovery used native posting IDs instead of manual composite
+            # keys. The URL proves tenant/vendor/context; a bare ID never does.
+            native_id = urlsplit(stored_url).path.rstrip("/").rsplit("/", 1)[-1]
+            if previous["ats"] == "smartrecruiters":
+                native_id = native_id.split("-", 1)[0]
+            native = (row.get("ats") == previous["ats"]
+                      and previous["ats"] not in {"custom", "linkedin"}
+                      and job_id == native_id)
+            # The feed can retain a provider-native key even when the exact
+            # posting URL is classified as custom by the manual URL grammar.
+            exact_native = False
+            if (stored_url == source_url and previous["ats"] == "custom"
+                    and row.get("ats") in {"greenhouse", "recruitee", "teamtailor",
+                                           "smartrecruiters"}):
+                exact_native = _manual_exact_feed_key(row["ats"], job_id, stored_url)
+                if not exact_native:
+                    exact_native_conflict = True
+            if canonical or legacy or native or exact_native:
+                matches[row["pk"]] = row
+        # Multiple storage keys for one proved posting are not uncertainty
+        # about whether it was submitted. Never select an eligible twin.
+        for row in matches.values():
+            if row.get("status") in _APPLIED_STATUSES:
+                return row, False
 
-    if len(matches) > 1:
+    # A direct pk hit without matching stored posting evidence is a conflict,
+    # not authority to reuse that row or to declare it an applied duplicate.
+    if exact_native_conflict or (direct and pk not in matches) or len(matches) > 1:
         return None, True
     return next(iter(matches.values()), None), False
+
+
+def _manual_posting_identity(url: str) -> tuple[str, str]:
+    """Read job-specific identity, not the reader's flattened brand/title.
+
+    The shared reader can merge metadata from API, site chrome and browser
+    sources. A source-verified JD is not field-level identity provenance.
+    Require one explicitly bound JobPosting object with both fields; if the
+    original page cannot establish that evidence, leave intake unresolved.
+    """
+    import re
+    from discovery.resolver import BROWSER_HEADERS
+    from tools import jd, posting_guard as pg
+
+    try:
+        read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
+        if not read:
+            return "", ""
+        html, effective = read
+        if not jd._same_posting_url(url, effective):
+            return "", ""
+        source_identity = _manual_role_identity(url)
+        if not source_identity:
+            return "", ""
+
+        def same_witness(value: object) -> bool:
+            if not isinstance(value, str) or not jd._same_posting_identity(url, value):
+                return False
+            witness = _manual_role_identity(value)
+            # The reader's generic slug rewrite can hide a different middle
+            # path context. Require the intake grammar's independent identity
+            # too, rather than using matching tail segments as authority.
+            return bool(witness
+                        and witness["ats"] == source_identity["ats"]
+                        and witness["job_id"] == source_identity["job_id"]
+                        and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
+                             or witness["linkedin_id"] == source_identity["linkedin_id"]))
+
+        parser = jd._JobHTMLIdentity()
+        parser.feed(html)
+        parser.close()
+        matches = []
+        for raw in parser.structured:
+            queue = [json.loads(raw)]
+            while queue:
+                item = queue.pop()
+                if isinstance(item, list):
+                    queue.extend(item)
+                    continue
+                if not isinstance(item, dict):
+                    continue
+                if isinstance(item.get("@graph"), list):
+                    queue.extend(item["@graph"])
+                kind = item.get("@type")
+                if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
+                    continue
+                page = item.get("mainEntityOfPage")
+                if isinstance(page, dict):
+                    page = page.get("@id") or page.get("url")
+                witnesses = [value for value in (item.get("url"), page)
+                             if value is not None and value != ""]
+                if witnesses and all(same_witness(value) for value in witnesses):
+                    matches.append(item)
+        if len(matches) != 1:
+            return "", ""
+        posting = matches[0]
+        company = jd._employer_name(posting.get("hiringOrganization"))
+        title = posting.get("title")
+        if not isinstance(title, str):
+            return "", ""
+        title = " ".join(pg.analyze(title)["text"].split())
+        # Genuine General Application and Talent Pool postings have a
+        # job-specific title; generic form/navigation labels do not.
+        if (not company or jd._vendor_site_name(company)
+                or not title or len(title) > 120 or jd._GENERIC_HEADING.match(title)
+                or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
+                                r"application(?: form)?|job application(?: form)?|"
+                                r"submit(?: your)? (?:application|cv|resume))",
+                                title, re.I)):
+            return "", ""
+        return company, title
+    except (ValueError, TypeError, AssertionError, RecursionError):
+        return "", ""
 
 
 def _manual_update_display(stores, pk: str, updates: dict) -> bool:
@@ -2385,6 +2519,7 @@ def create_app() -> FastAPI:
         """Resolve a posting's employer and durable identity before any row."""
         from core.models import JobRecord
         from tools import jd, posting_guard as pg
+        from tools.browser_apply import _APPLIED_STATUSES
 
         funded_tag = (body or {}).get("discovery_source") == "funded_no_opening"
         if (body or {}).get("discovery_source") not in (None, "", "funded_no_opening"):
@@ -2416,19 +2551,22 @@ def create_app() -> FastAPI:
             identity = {**identity, "company": funded_lead.name}
         stores = make_stores(settings)
         row, ambiguous = _manual_existing_role(stores.tracking, identity, url)
-        if ambiguous:
-            return {"ok": False, "error": "ambiguous_posting_identity"}
+        earlier, earlier_ambiguous = None, False
         if url != submitted_url:
             # A row stored under the short link keeps its custom URL identity.
-            # Look it up too, so resolving the link never hides a protected row.
+            # Collect both sides before deciding whether a row can be reused.
             submitted_identity = _manual_role_identity(submitted_url)
             if submitted_identity:
                 earlier, earlier_ambiguous = _manual_existing_role(
                     stores.tracking, submitted_identity, submitted_url)
-                if earlier_ambiguous or (
-                        earlier and row and earlier["pk"] != row["pk"]):
-                    return {"ok": False, "error": "ambiguous_posting_identity"}
-                row = row or earlier
+        if identity["ats"] != "linkedin" and any(
+                candidate and candidate.get("status") in _APPLIED_STATUSES
+                for candidate in (row, earlier)):
+            return {"ok": False, "error": "duplicate_application"}
+        if ambiguous or earlier_ambiguous or (
+                earlier and row and earlier["pk"] != row["pk"]):
+            return {"ok": False, "error": "ambiguous_posting_identity"}
+        row = row or earlier
         if not row and identity["ats"] == "linkedin":
             # A standalone LinkedIn ID proves a role, not its employer.
             return {"ok": False, "error": "employer_identity_unverified"}
@@ -2475,35 +2613,31 @@ def create_app() -> FastAPI:
             # the same original URL explicitly through this route.
             return {"ok": False, "error": "posting_reader_unavailable",
                     "retryable": True, "retry_after_seconds": 60}
-        title = meta.get("title") or (row or {}).get("title") or ""
-        if not isinstance(title, str) or not title.strip():
-            return {"ok": False, "error": "posting_title_invalid"}
-        page_company = jd._employer_name(meta.get("company"))
-        if (row and not funded_tag and page_company
+        page_company, title = _manual_posting_identity(read_url)
+        if not page_company or not title:
+            return {"ok": False, "error": "posting_identity_unresolved"}
+        if (row and not funded_tag
                 and page_company.casefold() != row["company"].casefold()):
             # New text cannot silently re-key or overwrite a protected identity.
             return {"ok": False, "error": "employer_identity_conflict"}
-        if not row and not funded_tag:
-            # Employer order for a new row: the posting page's own organization,
-            # then the ATS API's employer name, then the URL tenant label. A shared
-            # ATS host has no label (identity company is ""), so it never names one.
-            company = (page_company or jd.employer_for(read_url, meta)
-                       or identity["company"])
-            if not company:
-                return {"ok": False, "error": "employer_identity_unverified"}
         if funded_tag:
             from core.outreach_sources import SourceHold
             from discovery.career_ops import funded_apply_role_handoff
             try:
                 funded_apply_role_handoff(
                     settings, (body or {}).get("funded_company_id"),
-                    parsed_identity, read_url, meta)
+                    parsed_identity, read_url,
+                    {**meta, "title": title, "company": page_company})
             except SourceHold as exc:
                 return {"ok": False, "error": str(exc)}
-            if row and company.casefold() not in {
-                    funded_lead.name.casefold(),
-                    *(alias.casefold() for alias in funded_lead.aliases)}:
+            names = {funded_lead.name.casefold(),
+                     *(alias.casefold() for alias in funded_lead.aliases)}
+            if page_company.casefold() not in names:
+                return {"ok": False, "error": "funded_application_employer_mismatch"}
+            if row and company.casefold() not in names:
                 return {"ok": False, "error": "funded_existing_employer_mismatch"}
+        if not row:
+            company = page_company
 
         if row:
             if not _commit_manual_posting(pk, stores, meta):

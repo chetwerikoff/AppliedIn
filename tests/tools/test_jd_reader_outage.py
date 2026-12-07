@@ -1824,6 +1824,13 @@ def test_apply_role_transient_response_has_no_placeholder_then_valid_reentry(mon
             raise answer
         return answer
     monkeypatch.setattr(jd, "fetch_jd_meta", read)
+    # Only the final verified read can reach the posting identity check.
+    posting = {"@type": "JobPosting", "url": url, "title": "Synthetic role",
+               "hiringOrganization": {"name": "example-co"}}
+    page = ('<script type="application/ld+json">' + json.dumps(posting)
+            + "</script><p>" + GOOD + "</p>")
+    monkeypatch.setattr(jd, "_get",
+                        lambda address, headers: (page, url) if address == url else None)
     for expected in ("posting_reader_unavailable", "posting_removed",
                      "posting_source_unverified", "posting_reader_unavailable"):
         tasks = BackgroundTasks()

@@ -1,6 +1,7 @@
 """Synthetic assisted-extension JD sanitization and review binding."""
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import fakeredis
@@ -137,6 +138,15 @@ def test_invalid_extension_jd_degrades_to_empty_without_model_leak(extension):
 @pytest.fixture
 def manual_posting_routes(monkeypatch):
     from fastapi import BackgroundTasks
+    from tools import jd
+
+    # Intake checks the posting's own identity independently of the JD guard.
+    posting = {"@type": "JobPosting", "url": URL, "title": "Test Engineer",
+               "hiringOrganization": {"name": "example-co"}}
+    page = ('<script type="application/ld+json">' + json.dumps(posting)
+            + "</script><p>" + BODY + "</p>")
+    monkeypatch.setattr(jd, "_get",
+                        lambda url, headers: (page, URL) if url == URL else None)
 
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
     stores = SimpleNamespace(tracking=tracking)

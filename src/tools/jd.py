@@ -877,10 +877,16 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
     agree; a stamped source_url alone does not establish record provenance.
     """
     try:
+        from urllib.parse import parse_qsl
+
         if (result["posting_guard"].get("source_verified") is not True
+                or "hidden_text_retained" in result["posting_guard"].get("reasons", [])
                 or not _same_posting_url(endpoint, str(response.url))):
             return {}
         source = urlsplit(url)
+        if any(key.lower() in {"gh_jid", "ashby_jid"} and value != job_id
+               for key, value in parse_qsl(source.query, keep_blank_values=True)):
+            return {}
         record_id = record.get("id")
         hosted = record.get(url_field)
         if record_id is not None and str(record_id) != job_id:
@@ -897,8 +903,7 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
                     or not same_host
                     or source.path.rstrip("/") != target.path.rstrip("/")):
                 return {}
-            from urllib.parse import parse_qsl
-            if any(key in {"gh_jid", "ashby_jid"} and value != job_id
+            if any(key.lower() in {"gh_jid", "ashby_jid"} and value != job_id
                    for key, value in parse_qsl(target.query, keep_blank_values=True)):
                 return {}
         elif record_id is None:
@@ -916,10 +921,14 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
                     r"(?:Hiring employer|Hiring organization)\s*:\s*(.+)", line, re.I)
                 if match is None:
                     match = re.fullmatch(r"The hiring employer is (.+?)\.?", line, re.I)
+                if match is None:
+                    match = re.fullmatch(r"(.+?) is the hiring employer\.?", line, re.I)
                 if match is not None:
                     name = _employer_name(match[1])
                     if (not name or _vendor_site_name(name)
-                            or re.search(r"\b(?:or|and/or)\b|[/;:]", name, re.I)):
+                            or re.search(r"\b(?:or|not|unknown|undisclosed|confidential|"
+                                         r"multiple|either)\b|[/;:]", name, re.I)
+                            or name.casefold() in {"our client", "client", "n/a", "tbd"}):
                         return {}
                     names.add(name)
         if len({name.casefold() for name in names}) != 1:

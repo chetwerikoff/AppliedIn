@@ -868,11 +868,9 @@ def matched_source_witness(row: dict, meta: dict) -> bool:
 
 def _native_record_identity(url: str, response, endpoint: str, record: dict,
                             job_id: str, url_field: str, title: object,
-                            descriptions: tuple, result: dict) -> dict:
+                            result: dict, *, company: object = None) -> dict:
     """Optional posting-owned proof, independent of the shared reader metadata.
 
-    Board branding is not a job-specific employer. Accept a narrow explicit
-    hiring-employer statement in the selected record, not arbitrary mentions.
     The effective API endpoint and every available posting identifier must
     agree; a stamped source_url alone does not establish record provenance.
     """
@@ -910,33 +908,38 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
             return {}
         if not isinstance(title, str):
             return {}
-        names = set()
-        for description in descriptions:
-            if not isinstance(description, str):
-                continue
-            # Inspect visible description lines, not HTML attributes, board
-            # labels, unrelated mentions or flattened result metadata.
-            for line in pg.analyze(description)["text"].splitlines():
-                match = re.fullmatch(
-                    r"(?:Hiring employer|Hiring organization)\s*:\s*(.+)", line, re.I)
-                if match is None:
-                    match = re.fullmatch(r"The hiring employer is (.+?)\.?", line, re.I)
-                if match is None:
-                    match = re.fullmatch(r"(.+?) is the hiring employer\.?", line, re.I)
-                if match is not None:
-                    name = _employer_name(match[1])
-                    if (not name or _vendor_site_name(name)
-                            or re.search(r"\b(?:or|not|unknown|undisclosed|confidential|"
-                                         r"multiple|either)\b|[/;:]", name, re.I)
-                            or name.casefold() in {"our client", "client", "n/a", "tbd"}):
-                        return {}
-                    names.add(name)
-        if len({name.casefold() for name in names}) != 1:
-            return {}
-        return {"source_url": url, "company": sorted(names)[0], "title": title}
+        return {"source_url": url, "company": _employer_name(company), "title": title}
     except (ValueError, TypeError, AttributeError, RuntimeError):
         # Ineligible identity evidence must not change reader availability.
         return {}
+
+
+def _native_page_identity(url: str, proof: dict, html: str) -> None:
+    """Use an ATS page title only when it names the selected API role verbatim."""
+    try:
+        parser = _JobHTMLIdentity()
+        parser.feed(html)
+        parser.close()
+        proof["page_scripts"] = parser.structured
+
+        match = _TITLE_RX.search(html)
+        if match is None:
+            return
+        page_title = " ".join(unescape(re.sub(r"<[^>]*>", " ", match[1])).split())
+        api_title = proof.get("title")
+        if not isinstance(api_title, str) or not api_title:
+            return
+        host = (urlsplit(url).hostname or "").lower()
+        if host == "jobs.ashbyhq.com":
+            role_title, separator, company = page_title.partition(" @ ")
+        elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
+            company, separator, role_title = page_title.rpartition(" - ")
+        else:
+            return
+        if separator and role_title.casefold() == api_title.casefold():
+            proof["company"] = _employer_name(company)
+    except (AssertionError, TypeError, ValueError):
+        return
 
 
 def _from_ats(url: str) -> dict | None:
@@ -997,7 +1000,7 @@ def _from_ats(url: str) -> dict | None:
                                       _ashby_body_length=len(pg.analyze(description)["text"]))
                         proof = _native_record_identity(
                             url, r, endpoint, j, job_id, "jobUrl", j.get("title"),
-                            (j.get("descriptionPlain"), html), result)
+                            result)
                         if proof:
                             result["native_record_identity"] = proof
                         return result
@@ -1020,7 +1023,7 @@ def _from_ats(url: str) -> dict | None:
                     result["api_company"] = employer
                 proof = _native_record_identity(
                     url, r, endpoint + "?content=true", j, job_id, "absolute_url",
-                    j.get("title"), (html,), result)
+                    j.get("title"), result, company=j.get("company_name"))
                 if proof:
                     result["native_record_identity"] = proof
                 return result
@@ -1052,7 +1055,7 @@ def _from_ats(url: str) -> dict | None:
                 result.update(source_kind="ats_html", source_url=url)
                 proof = _native_record_identity(
                     url, r, endpoint, j, job_id, "hostedUrl", j.get("text"),
-                    (j.get("descriptionPlain"), html), result)
+                    result)
                 if proof:
                     result["native_record_identity"] = proof
                 return result
@@ -1160,6 +1163,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         return api_ats
     ats = _from_ats(url)
     if ats and ats.get("_ashby_body_length", len(ats["text"])) > 200:
+        proof = ats.get("native_record_identity")
+        if isinstance(proof, dict) and not proof.get("company"):
+            page_read = _get(url, {})
+            if page_read is not None and _same_posting_url(url, page_read[1]):
+                _native_page_identity(url, proof, page_read[0])
         return _public_ats(ats)
     from discovery.resolver import BROWSER_HEADERS
 
@@ -1196,10 +1204,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         # Keep only the structured page input needed for intake's strict
         # existing JobPosting validator. A short-page fallback must not lose
         # an already observed conflicting witness.
-        parser = _JobHTMLIdentity()
-        parser.feed(html)
-        parser.close()
-        ats["native_record_identity"]["page_scripts"] = parser.structured
+        _native_page_identity(url, ats["native_record_identity"], html)
     if same_source and not ats:
         embedded = _from_embedded_ats(url, html)
         if embedded is not None:

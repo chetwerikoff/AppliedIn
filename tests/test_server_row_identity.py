@@ -1497,21 +1497,21 @@ def native_transport(env, monkeypatch):
     def install(url, ats, *, employer="Example Co", title=_NATIVE_TITLE,
                 page_employer="", page_title="", short=False,
                 wrong_id=False, wrong_url=False, redirected=False,
-                board_name="Unrelated Board Brand", embedded_url=None):
+                document_title=None, board_name=None, embedded_url=None):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
-        stated = f"Hiring employer: {employer}" if employer else "About the role"
         body = ("Design offline integrations and review safe identity boundaries."
                 if short else JD_TEXT)
-        plain = stated + "\n" + body
-        html = f"<p>{stated}</p><p>{body}</p>"
+        plain = body
+        html = f"<p>{body}</p>"
         target = url.replace(org, "other-synthetic-board") if wrong_url else url
         returned_id = "9999" if wrong_id else job_id
         if ats == "greenhouse":
             endpoint = f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs/{job_id}?content=true"
             record = {"id": int(returned_id), "absolute_url": target,
-                      "title": title, "company_name": board_name, "content": html}
+                      "title": title, "company_name": board_name or employer,
+                      "content": html}
             payload = record
         elif ats == "ashby":
             endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
@@ -1529,6 +1529,14 @@ def native_transport(env, monkeypatch):
         # No qualifying JSON-LD by default: the hosted Ashby page is a
         # client-rendered shell on the API-only path.
         page = '<div id="app"></div>' if ats == "ashby" else "<h1>Application Form</h1>"
+        if document_title is None:
+            if ats == "ashby":
+                document_title = f"{title} @ {employer}" if employer else title
+            elif ats == "lever":
+                document_title = f"{employer} - {title}" if employer else title
+            else:
+                document_title = "Application Form"
+        page = f"<html><head><title>{document_title}</title></head><body>{page}"
         if page_employer or page_title:
             posting = {"@type": "JobPosting", "url": page_url,
                        "hiringOrganization": {"name": page_employer},
@@ -1537,6 +1545,7 @@ def native_transport(env, monkeypatch):
         if embedded_url:
             page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
         page += "<p>" + JD_TEXT + "</p>"
+        page += "</body></html>"
         requests = []
         redirected_endpoint = endpoint.replace(org, "other-synthetic-board")
 
@@ -1587,8 +1596,8 @@ def test_native_record_identity_admits_without_page_jsonld(env, native_transport
     requests, endpoint = native_transport(url, ats)
     result = _apply(env, url).json()
     _assert_native_intake(env, url, ats, result)
-    # A complete API-only witness must not incur a conflict-only page read.
-    assert requests == [endpoint]
+    # Ashby needs its page title as employer evidence; other vendors do not.
+    assert requests == ([endpoint, url] if ats in {"ashby", "lever"} else [endpoint])
 
 
 @pytest.mark.parametrize(("url", "ats"), _NATIVE_CASES)
@@ -1694,6 +1703,21 @@ def test_native_record_refresh_retains_existing_key(env, native_transport):
     assert list(env.tracking.rows) == [first["pk"]]
     assert env.tracking.rows[first["pk"]]["title"] == again["title"]
     assert env.runs == [first["pk"]]
+
+
+@pytest.mark.parametrize(("case", "invalid"), [
+    (0, {"wrong_url": True}),
+    (3, {"document_title": "Synthetic Staff Engineer @ Example Co"}),
+    (4, {"document_title": "Example Co - Synthetic Staff Engineer"}),
+])
+def test_native_record_identity_rejects_unbound_or_page_title_mismatch(
+        env, native_transport, case, invalid):
+    url, ats = _NATIVE_CASES[case]
+    native_transport(url, ats, **invalid)
+    result = _apply(env, url).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
 
 
 def test_embedded_native_record_does_not_authorize_custom_intake(env, native_transport):

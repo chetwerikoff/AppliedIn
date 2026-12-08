@@ -1033,7 +1033,9 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             return api
     # Never assemble incomplete pairs. An unbound or incomplete API record
     # is not a competing witness and cannot invalidate valid page evidence.
-    return _manual_posting_identity(url)
+    scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
+    return (_manual_posting_identity(url, scripts=scripts)
+            if isinstance(scripts, list) else _manual_posting_identity(url))
 
 
 def _manual_update_display(stores, pk: str, updates: dict) -> bool:

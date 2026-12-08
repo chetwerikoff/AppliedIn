@@ -96,7 +96,6 @@ def _note_browser_problem(problem: str) -> None:
         _browser_retry = (time.monotonic() + 300, problem)
 
 _TAG_RX = re.compile(r"<(script|style|noscript)\b.*?</\1>", re.S | re.I)
-_TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 _H1_RX = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S | re.I)
 _SPLIT_RX = re.compile(r"\s[|\-–—]\s|\s+at\s+")
 _ATS_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
@@ -513,6 +512,8 @@ class _JobHTMLIdentity(HTMLParser):
         self.canonicals: list[str] = []
         self.structured: list[str] = []
         self._ld: list[str] | None = None
+        self.title = ""
+        self._title: list[str] | None = None
         self.meta: dict[str, str] = {}
         self.headings: list[tuple[str, str, str, bool]] = []
         self._heading: list[str] | None = None
@@ -527,6 +528,8 @@ class _JobHTMLIdentity(HTMLParser):
             self.canonicals.append(fields.get("href") or "")
         if tag == "script" and (fields.get("type") or "").lower() == "application/ld+json":
             self._ld = []
+        if tag == "title" and self._title is None and not self.title:
+            self._title = []
         if tag == "meta":
             key = (fields.get("property") or fields.get("name") or "").lower()
             if key in {"og:title", "og:site_name", "og:type"}:
@@ -543,6 +546,8 @@ class _JobHTMLIdentity(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._ld is not None:
             self._ld.append(data)
+        if self._title is not None:
+            self._title.append(data)
         if self._heading is not None:
             self._heading.append(data)
 
@@ -550,6 +555,9 @@ class _JobHTMLIdentity(HTMLParser):
         if tag == "script" and self._ld is not None:
             self.structured.append("".join(self._ld))
             self._ld = None
+        if tag == "title" and self._title is not None:
+            self.title = " ".join("".join(self._title).split())
+            self._title = None
         if tag == self._heading_tag and self._heading is not None:
             self.headings.append((tag, unescape("".join(self._heading)).strip(),
                                   self._heading_hint, self._heading_in_banner))
@@ -922,10 +930,9 @@ def _native_page_identity(url: str, proof: dict, html: str) -> None:
         parser.close()
         proof["page_scripts"] = parser.structured
 
-        match = _TITLE_RX.search(html)
-        if match is None:
+        if not parser.title:
             return
-        page_title = " ".join(unescape(re.sub(r"<[^>]*>", " ", match[1])).split())
+        page_title = parser.title
         api_title = proof.get("title")
         if not isinstance(api_title, str) or not api_title:
             return

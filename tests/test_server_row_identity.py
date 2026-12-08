@@ -1720,6 +1720,16 @@ def test_native_record_identity_rejects_unbound_or_page_title_mismatch(
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls
 
 
+def test_native_identity_ignores_title_markup_inside_script():
+    proof = {"title": _NATIVE_TITLE}
+    html = ('<script>const sample = "<title>Synthetic Platform Engineer @ Fiction Co'
+            '</title>";</script><title>Application Form</title>')
+    jd._native_page_identity(
+        "https://jobs.ashbyhq.com/synthetic-board/11111111-2222-4333-8444-555555555555",
+        proof, html)
+    assert not proof.get("company")
+
+
 def test_embedded_native_record_does_not_authorize_custom_intake(env, native_transport):
     native, ats = _NATIVE_CASES[0]
     custom = "https://careers.example-co.com/jobs/opening?gh_jid=4242"

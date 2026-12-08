@@ -21,6 +21,10 @@ from core.storage.base import (
 )
 from tools import jd, posting_guard as pg
 
+# Keep the real reader entry points for the transport-backed intake cases.
+_REAL_FETCH_JD_META = jd.fetch_jd_meta
+_REAL_GET = jd._get
+
 
 JD_TEXT = (
     "Example Co is seeking a synthetic platform engineer to design safe "
@@ -1470,3 +1474,266 @@ def test_tailor_text_background_success_is_result_aware(env, monkeypatch, outcom
     reply = env.client.post("/actions/tailor-text", json={"text": JD_TEXT})
     assert reply.json()["ok"] is True
     assert [kind for kind, _ in events if kind == "applied"] == (["applied"] if success else [])
+
+
+# #457: the regression is at the real reader/intake seam, not a fabricated
+# flattened metadata field. All HTTP responses below are synthetic.
+_NATIVE_CASES = [
+    ("https://boards.greenhouse.io/synthetic-board/jobs/4242", "greenhouse"),
+    ("https://job-boards.greenhouse.io/synthetic-board/jobs/4242", "greenhouse"),
+    ("https://job-boards.eu.greenhouse.io/synthetic-board/jobs/4242", "greenhouse"),
+    ("https://jobs.ashbyhq.com/synthetic-board/11111111-2222-4333-8444-555555555555", "ashby"),
+    ("https://jobs.lever.co/synthetic-board/11111111-2222-4333-8444-555555555555", "lever"),
+    ("https://jobs.eu.lever.co/synthetic-board/11111111-2222-4333-8444-555555555555", "lever"),
+]
+_NATIVE_TITLE = "Synthetic Platform Engineer"
+
+
+@pytest.fixture
+def native_transport(env, monkeypatch):
+    import httpx
+    from urllib.parse import urlsplit
+
+    def install(url, ats, *, employer="Example Co", title=_NATIVE_TITLE,
+                page_employer="", page_title="", short=False,
+                wrong_id=False, wrong_url=False, redirected=False,
+                document_title=None, board_name=None, embedded_url=None):
+        source = urlsplit(url)
+        org = source.path.split("/")[1]
+        job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
+        body = ("Design offline integrations and review safe identity boundaries."
+                if short else JD_TEXT)
+        plain = body
+        html = f"<p>{body}</p>"
+        target = url.replace(org, "other-synthetic-board") if wrong_url else url
+        returned_id = "9999" if wrong_id else job_id
+        if ats == "greenhouse":
+            endpoint = f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs/{job_id}?content=true"
+            record = {"id": int(returned_id), "absolute_url": target,
+                      "title": title, "company_name": board_name or employer,
+                      "content": html}
+            payload = record
+        elif ats == "ashby":
+            endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
+            record = {"id": returned_id, "jobUrl": target, "title": title,
+                      "descriptionHtml": html, "descriptionPlain": plain}
+            payload = {"jobs": [record]}
+        else:
+            api_host = "api.eu.lever.co" if source.hostname == "jobs.eu.lever.co" else "api.lever.co"
+            endpoint = f"https://{api_host}/v0/postings/{org}/{job_id}"
+            record = {"id": returned_id, "hostedUrl": target, "text": title,
+                      "description": html, "descriptionPlain": plain}
+            payload = record
+
+        page_url = embedded_url or url
+        # No qualifying JSON-LD by default: the hosted Ashby page is a
+        # client-rendered shell on the API-only path.
+        page = '<div id="app"></div>' if ats == "ashby" else "<h1>Application Form</h1>"
+        if document_title is None:
+            if ats == "ashby":
+                document_title = f"{title} @ {employer}" if employer else title
+            elif ats == "lever":
+                document_title = f"{employer} - {title}" if employer else title
+            else:
+                document_title = "Application Form"
+        page = f"<html><head><title>{document_title}</title></head><body>{page}"
+        if page_employer or page_title:
+            posting = {"@type": "JobPosting", "url": page_url,
+                       "hiringOrganization": {"name": page_employer},
+                       "title": page_title}
+            page += '<script type="application/ld+json">' + json.dumps(posting) + "</script>"
+        if embedded_url:
+            page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
+        page += "<p>" + JD_TEXT + "</p>"
+        page += "</body></html>"
+        requests = []
+        redirected_endpoint = endpoint.replace(org, "other-synthetic-board")
+
+        def respond(request):
+            requested = str(request.url)
+            requests.append(requested)
+            if requested == endpoint:
+                if redirected:
+                    return httpx.Response(302, headers={"location": redirected_endpoint})
+                return httpx.Response(200, json=payload)
+            if redirected and requested == redirected_endpoint:
+                return httpx.Response(200, json=payload)
+            if requested == page_url:
+                return httpx.Response(200, text=page)
+            pytest.fail(f"unexpected synthetic HTTP request: {requested}")
+
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(jd, "httpx", SimpleNamespace(
+            Client=lambda **kwargs: httpx.Client(transport=transport, **kwargs),
+            HTTPError=httpx.HTTPError))
+        monkeypatch.setattr(jd, "fetch_jd_meta", _REAL_FETCH_JD_META)
+        monkeypatch.setattr(jd, "_get", _REAL_GET)
+
+        def no_browser(*args, **kwargs):
+            pytest.fail("native fixture must not drive the browser")
+
+        monkeypatch.setattr(jd, "_from_chrome", no_browser)
+        return requests, endpoint
+
+    return install
+
+
+def _assert_native_intake(env, url, ats, result, company="Example Co", title=_NATIVE_TITLE):
+    assert result["ok"] is True
+    assert result["company"] == company and result["title"] == title
+    assert list(env.tracking.rows) == [result["pk"]]
+    row = env.tracking.rows[result["pk"]]
+    assert row["company"] == company and row["title"] == title
+    assert row["ats"] == ats and row["jd_url"] == url
+    assert row["job_id"] == server._manual_role_identity(url)["job_id"]
+    assert row["posting_guard"]["source_verified"] is True
+    assert row["status"] == "found"
+    assert env.runs == [result["pk"]]
+
+
+@pytest.mark.parametrize(("url", "ats"), _NATIVE_CASES)
+def test_native_record_identity_admits_without_page_jsonld(env, native_transport, url, ats):
+    requests, endpoint = native_transport(url, ats)
+    result = _apply(env, url).json()
+    _assert_native_intake(env, url, ats, result)
+    # Ashby needs its page title as employer evidence; other vendors do not.
+    assert requests == ([endpoint, url] if ats in {"ashby", "lever"} else [endpoint])
+
+
+@pytest.mark.parametrize(("url", "ats"), _NATIVE_CASES)
+def test_native_page_identity_survives_missing_record_employer(env, native_transport, url, ats):
+    requests, endpoint = native_transport(
+        url, ats, employer="", page_employer="Example Page Co", page_title=_NATIVE_TITLE)
+    result = _apply(env, url).json()
+    _assert_native_intake(env, url, ats, result, company="Example Page Co")
+    assert requests == [endpoint, url]
+
+
+@pytest.mark.parametrize(("page_employer", "page_title", "succeeds"), [
+    ("Other Synthetic Co", _NATIVE_TITLE, False),
+    ("Example Co", "Synthetic Staff Engineer", False),
+    ("example co", _NATIVE_TITLE.lower(), True),
+    ("Example Co", "", True),
+    ("", "", True),
+])
+def test_native_record_and_observed_page_conflict(
+        env, native_transport, page_employer, page_title, succeeds):
+    url, ats = _NATIVE_CASES[3]
+    requests, endpoint = native_transport(
+        url, ats, short=True, page_employer=page_employer, page_title=page_title)
+    result = _apply(env, url).json()
+    if succeeds:
+        _assert_native_intake(env, url, ats, result)
+    else:
+        assert result == {"ok": False, "error": "posting_identity_unresolved"}
+        assert not env.tracking.rows and not env.runs
+        assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert requests == [endpoint, url]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize(("employer", "title", "page_employer", "page_title"), [
+    ("", _NATIVE_TITLE, "", ""),
+    ("", _NATIVE_TITLE, "Example Co", ""),
+    ("Example Co", "", "", _NATIVE_TITLE),
+    ("Example Co", "Application Form", "Example Co", ""),
+])
+def test_native_incomplete_pairs_never_assemble(
+        env, native_transport, existing, employer, title, page_employer, page_title):
+    url, ats = _NATIVE_CASES[1]
+    if existing:
+        old = JobRecord(company="Example Co", title="Old",
+                        job_id=server._manual_role_identity(url)["job_id"],
+                        jd_url=url, jd_text="old", ats=ats)
+        assert env.tracking.put_new(old)
+    before = deepcopy(env.tracking.rows)
+    native_transport(url, ats, employer=employer, title=title,
+                     page_employer=page_employer, page_title=page_title)
+    assert _apply(env, url).json() == {"ok": False, "error": "posting_identity_unresolved"}
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize(("case", "invalid"), [
+    (3, {"wrong_id": True}),  # Ashby reader matches the URL OR id.
+    (1, {"wrong_url": True}),  # Greenhouse reader does not check absolute_url.
+    (3, {"redirected": True}),  # Effective API tenant is not the requested tenant.
+    (4, {"redirected": True}),
+])
+@pytest.mark.parametrize("valid_page", [False, True])
+def test_ineligible_native_api_is_not_a_competing_identity(
+        env, native_transport, case, invalid, valid_page):
+    url, ats = _NATIVE_CASES[case]
+    native_transport(url, ats, **invalid,
+                     page_employer="Example Page Co" if valid_page else "",
+                     page_title=_NATIVE_TITLE if valid_page else "")
+    result = _apply(env, url).json()
+    if valid_page:
+        _assert_native_intake(env, url, ats, result, company="Example Page Co")
+    else:
+        assert result == {"ok": False, "error": "posting_identity_unresolved"}
+        assert not env.tracking.rows and not env.runs
+        assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+def test_native_record_conflict_does_not_refresh_existing_row(env, native_transport):
+    url, ats = _NATIVE_CASES[3]
+    old = JobRecord(company="Example Co", title="Old",
+                    job_id=server._manual_role_identity(url)["job_id"],
+                    jd_url=url, jd_text="old", ats=ats)
+    assert env.tracking.put_new(old)
+    before = deepcopy(env.tracking.rows)
+    native_transport(url, ats, short=True, page_employer="Other Synthetic Co",
+                     page_title=_NATIVE_TITLE)
+    assert _apply(env, url).json() == {"ok": False, "error": "posting_identity_unresolved"}
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+def test_native_record_refresh_retains_existing_key(env, native_transport):
+    url, ats = _NATIVE_CASES[1]
+    native_transport(url, ats)
+    first = _apply(env, url).json()
+    _assert_native_intake(env, url, ats, first)
+    native_transport(url, ats, title="Synthetic Staff Engineer")
+    again = _apply(env, url).json()
+    assert again["ok"] and again["status"] == "existing"
+    assert again["pk"] == first["pk"] and again["title"] == "Synthetic Staff Engineer"
+    assert list(env.tracking.rows) == [first["pk"]]
+    assert env.tracking.rows[first["pk"]]["title"] == again["title"]
+    assert env.runs == [first["pk"]]
+
+
+@pytest.mark.parametrize(("case", "invalid"), [
+    (0, {"wrong_url": True}),
+    (3, {"document_title": "Synthetic Staff Engineer @ Example Co"}),
+    (4, {"document_title": "Example Co - Synthetic Staff Engineer"}),
+])
+def test_native_record_identity_rejects_unbound_or_page_title_mismatch(
+        env, native_transport, case, invalid):
+    url, ats = _NATIVE_CASES[case]
+    native_transport(url, ats, **invalid)
+    result = _apply(env, url).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+def test_native_identity_ignores_title_markup_inside_script():
+    proof = {"title": _NATIVE_TITLE}
+    html = ('<script>const sample = "<title>Synthetic Platform Engineer @ Fiction Co'
+            '</title>";</script><title>Application Form</title>')
+    jd._native_page_identity(
+        "https://jobs.ashbyhq.com/synthetic-board/11111111-2222-4333-8444-555555555555",
+        proof, html)
+    assert not proof.get("company")
+
+
+def test_embedded_native_record_does_not_authorize_custom_intake(env, native_transport):
+    native, ats = _NATIVE_CASES[0]
+    custom = "https://careers.example-co.com/jobs/opening?gh_jid=4242"
+    native_transport(native, ats, embedded_url=custom)
+    assert _apply(env, custom).json() == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls

@@ -96,7 +96,6 @@ def _note_browser_problem(problem: str) -> None:
         _browser_retry = (time.monotonic() + 300, problem)
 
 _TAG_RX = re.compile(r"<(script|style|noscript)\b.*?</\1>", re.S | re.I)
-_TITLE_RX = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
 _H1_RX = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S | re.I)
 _SPLIT_RX = re.compile(r"\s[|\-–—]\s|\s+at\s+")
 _ATS_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,100}\Z")
@@ -513,6 +512,8 @@ class _JobHTMLIdentity(HTMLParser):
         self.canonicals: list[str] = []
         self.structured: list[str] = []
         self._ld: list[str] | None = None
+        self.title = ""
+        self._title: list[str] | None = None
         self.meta: dict[str, str] = {}
         self.headings: list[tuple[str, str, str, bool]] = []
         self._heading: list[str] | None = None
@@ -527,6 +528,8 @@ class _JobHTMLIdentity(HTMLParser):
             self.canonicals.append(fields.get("href") or "")
         if tag == "script" and (fields.get("type") or "").lower() == "application/ld+json":
             self._ld = []
+        if tag == "title" and self._title is None and not self.title:
+            self._title = []
         if tag == "meta":
             key = (fields.get("property") or fields.get("name") or "").lower()
             if key in {"og:title", "og:site_name", "og:type"}:
@@ -543,6 +546,8 @@ class _JobHTMLIdentity(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._ld is not None:
             self._ld.append(data)
+        if self._title is not None:
+            self._title.append(data)
         if self._heading is not None:
             self._heading.append(data)
 
@@ -550,6 +555,9 @@ class _JobHTMLIdentity(HTMLParser):
         if tag == "script" and self._ld is not None:
             self.structured.append("".join(self._ld))
             self._ld = None
+        if tag == "title" and self._title is not None:
+            self.title = " ".join("".join(self._title).split())
+            self._title = None
         if tag == self._heading_tag and self._heading is not None:
             self.headings.append((tag, unescape("".join(self._heading)).strip(),
                                   self._heading_hint, self._heading_in_banner))
@@ -866,6 +874,81 @@ def matched_source_witness(row: dict, meta: dict) -> bool:
                      and row.get("discovery_source") != "career_ops")))
 
 
+def _native_record_identity(url: str, response, endpoint: str, record: dict,
+                            job_id: str, url_field: str, title: object,
+                            result: dict, *, company: object = None) -> dict:
+    """Optional posting-owned proof, independent of the shared reader metadata.
+
+    The effective API endpoint and every available posting identifier must
+    agree; a stamped source_url alone does not establish record provenance.
+    """
+    try:
+        from urllib.parse import parse_qsl
+
+        if (result["posting_guard"].get("source_verified") is not True
+                or "hidden_text_retained" in result["posting_guard"].get("reasons", [])
+                or not _same_posting_url(endpoint, str(response.url))):
+            return {}
+        source = urlsplit(url)
+        if any(key.lower() in {"gh_jid", "ashby_jid"} and value != job_id
+               for key, value in parse_qsl(source.query, keep_blank_values=True)):
+            return {}
+        record_id = record.get("id")
+        hosted = record.get(url_field)
+        if record_id is not None and str(record_id) != job_id:
+            return {}
+        if hosted:
+            if not isinstance(hosted, str) or not _valid_reader_url(hosted):
+                return {}
+            target = urlsplit(hosted)
+            # The two US Greenhouse hosted names are alternate board URLs.
+            us_boards = {"boards.greenhouse.io", "job-boards.greenhouse.io"}
+            same_host = (source.hostname == target.hostname
+                         or {source.hostname, target.hostname} <= us_boards)
+            if (target.scheme != "https" or target.port not in (None, 443)
+                    or not same_host
+                    or source.path.rstrip("/") != target.path.rstrip("/")):
+                return {}
+            if any(key.lower() in {"gh_jid", "ashby_jid"} and value != job_id
+                   for key, value in parse_qsl(target.query, keep_blank_values=True)):
+                return {}
+        elif record_id is None:
+            return {}
+        if not isinstance(title, str):
+            return {}
+        return {"source_url": url, "company": _employer_name(company), "title": title}
+    except (ValueError, TypeError, AttributeError, RuntimeError):
+        # Ineligible identity evidence must not change reader availability.
+        return {}
+
+
+def _native_page_identity(url: str, proof: dict, html: str) -> None:
+    """Use an ATS page title only when it names the selected API role verbatim."""
+    try:
+        parser = _JobHTMLIdentity()
+        parser.feed(html)
+        parser.close()
+        proof["page_scripts"] = parser.structured
+
+        if not parser.title:
+            return
+        page_title = parser.title
+        api_title = proof.get("title")
+        if not isinstance(api_title, str) or not api_title:
+            return
+        host = (urlsplit(url).hostname or "").lower()
+        if host == "jobs.ashbyhq.com":
+            role_title, separator, company = page_title.partition(" @ ")
+        elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
+            company, separator, role_title = page_title.rpartition(" - ")
+        else:
+            return
+        if separator and role_title.casefold() == api_title.casefold():
+            proof["company"] = _employer_name(company)
+    except (AssertionError, TypeError, ValueError):
+        return
+
+
 def _from_ats(url: str) -> dict | None:
     """Match an exact ATS posting and inspect all exposed HTML variants."""
     from urllib.parse import urlparse
@@ -895,7 +978,8 @@ def _from_ats(url: str) -> dict | None:
             if ashby:
                 from discovery.adapters.ashby import ashby_jd_text, ashby_location_metadata
 
-                r = c.get(f"https://api.ashbyhq.com/posting-api/job-board/{org}")
+                endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
+                r = c.get(endpoint)
                 r.raise_for_status()
                 for j in r.json().get("jobs", []):
                     target_raw = str(j.get("jobUrl") or "")
@@ -921,10 +1005,15 @@ def _from_ats(url: str) -> dict | None:
                         result.update(source_kind="ats_html", source_url=url,
                                       _ashby_metadata=metadata,
                                       _ashby_body_length=len(pg.analyze(description)["text"]))
+                        proof = _native_record_identity(
+                            url, r, endpoint, j, job_id, "jobUrl", j.get("title"),
+                            result)
+                        if proof:
+                            result["native_record_identity"] = proof
                         return result
             elif greenhouse:
-                r = c.get(f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs/{job_id}",
-                          params={"content": "true"})
+                endpoint = f"https://boards-api.greenhouse.io/v1/boards/{org}/jobs/{job_id}"
+                r = c.get(endpoint, params={"content": "true"})
                 r.raise_for_status()
                 j = r.json()
                 if not isinstance(j, dict) or (
@@ -939,10 +1028,16 @@ def _from_ats(url: str) -> dict | None:
                 # tracked row's stored name is never re-judged against it.
                 if employer := _employer_name(j.get("company_name")):
                     result["api_company"] = employer
+                proof = _native_record_identity(
+                    url, r, endpoint + "?content=true", j, job_id, "absolute_url",
+                    j.get("title"), result, company=j.get("company_name"))
+                if proof:
+                    result["native_record_identity"] = proof
                 return result
             elif lever:
                 api_host = "api.eu.lever.co" if host == "jobs.eu.lever.co" else "api.lever.co"
-                r = c.get(f"https://{api_host}/v0/postings/{org}/{job_id}")
+                endpoint = f"https://{api_host}/v0/postings/{org}/{job_id}"
+                r = c.get(endpoint)
                 r.raise_for_status()
                 j = r.json()
                 hosted = str(j.get("hostedUrl") or "")
@@ -965,6 +1060,11 @@ def _from_ats(url: str) -> dict | None:
                                   html_variants=variants, source_required=True,
                                   source_complete=bool(html))
                 result.update(source_kind="ats_html", source_url=url)
+                proof = _native_record_identity(
+                    url, r, endpoint, j, job_id, "hostedUrl", j.get("text"),
+                    result)
+                if proof:
+                    result["native_record_identity"] = proof
                 return result
     except Exception as exc:  # noqa: BLE001 — fail closed to other readers
         log.debug("board API miss for %s: %s", url, exc)
@@ -997,6 +1097,7 @@ def _from_embedded_ats(url: str, html: str) -> dict | None:
         for token in tokens[:3]:
             hit = _from_ats(f"https://boards.greenhouse.io/{token}/jobs/{gh_jid}")
             if hit and hit["posting_guard"].get("source_verified") is True:
+                hit.pop("native_record_identity", None)
                 hit.update(source_url=url)
                 return hit
     ashby_jid = query.get("ashby_jid", "")
@@ -1007,6 +1108,7 @@ def _from_embedded_ats(url: str, html: str) -> dict | None:
             hosted = f"https://jobs.ashbyhq.com/{slug}/{ashby_jid}"
             hit = _from_ats(hosted)
             if hit and hit.get("_ashby_body_length", len(hit["text"])) > 200:
+                hit.pop("native_record_identity", None)
                 hit.update(source_url=url, ashby_hosted_url=hosted)
                 return hit
     return None
@@ -1068,6 +1170,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         return api_ats
     ats = _from_ats(url)
     if ats and ats.get("_ashby_body_length", len(ats["text"])) > 200:
+        proof = ats.get("native_record_identity")
+        if isinstance(proof, dict) and not proof.get("company"):
+            page_read = _get(url, {})
+            if page_read is not None and _same_posting_url(url, page_read[1]):
+                _native_page_identity(url, proof, page_read[0])
         return _public_ats(ats)
     from discovery.resolver import BROWSER_HEADERS
 
@@ -1091,6 +1198,8 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             selected = _ashby_selected_text(seen["text"], ats, url)
             merged = pg.merge(selected, seen["posting_guard"], ats["posting_guard"])
             seen.update(merged)
+            if ats.get("native_record_identity"):
+                seen["native_record_identity"] = ats["native_record_identity"]
         return seen
 
     # _get supplies the effective URL after redirects. Legacy synthetic
@@ -1098,6 +1207,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     html, effective_url = (html_read if isinstance(html_read, tuple)
                            else (html_read, url))
     same_source = _same_posting_url(url, effective_url)
+    if same_source and ats and ats.get("native_record_identity"):
+        # Keep only the structured page input needed for intake's strict
+        # existing JobPosting validator. A short-page fallback must not lose
+        # an already observed conflicting witness.
+        _native_page_identity(url, ats["native_record_identity"], html)
     if same_source and not ats:
         embedded = _from_embedded_ats(url, html)
         if embedded is not None:
@@ -1152,6 +1266,8 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
                             ats["posting_guard"], source_witness=complete_ats)
         hit.update(combined)
         if complete_ats and ats.get("source_url") == url:
+            if ats.get("native_record_identity"):
+                hit["native_record_identity"] = ats["native_record_identity"]
             hit.update(source_kind="ats_html", source_url=url)
             if not same_source:
                 hit.pop("company", None)

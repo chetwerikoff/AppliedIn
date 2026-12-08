@@ -922,7 +922,28 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
     return next(iter(matches.values()), None), False
 
 
-def _manual_posting_identity(url: str) -> tuple[str, str]:
+def _manual_identity_pair(company: object, title: object) -> tuple[str, str]:
+    """Validate both posting-owned fields identically for either witness."""
+    import re
+    from tools import jd, posting_guard as pg
+
+    company = jd._employer_name(company)
+    if not isinstance(title, str):
+        return "", ""
+    title = " ".join(pg.analyze(title)["text"].split())
+    # Genuine General Application and Talent Pool postings have a
+    # job-specific title; generic form/navigation labels do not.
+    if (not company or jd._vendor_site_name(company)
+            or not title or len(title) > 120 or jd._GENERIC_HEADING.match(title)
+            or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
+                            r"application(?: form)?|job application(?: form)?|"
+                            r"submit(?: your)? (?:application|cv|resume))",
+                            title, re.I)):
+        return "", ""
+    return company, title
+
+
+def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> tuple[str, str]:
     """Read job-specific identity, not the reader's flattened brand/title.
 
     The shared reader can merge metadata from API, site chrome and browser
@@ -930,17 +951,21 @@ def _manual_posting_identity(url: str) -> tuple[str, str]:
     Require one explicitly bound JobPosting object with both fields; if the
     original page cannot establish that evidence, leave intake unresolved.
     """
-    import re
     from discovery.resolver import BROWSER_HEADERS
-    from tools import jd, posting_guard as pg
+    from tools import jd
 
     try:
-        read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
-        if not read:
-            return "", ""
-        html, effective = read
-        if not jd._same_posting_url(url, effective):
-            return "", ""
+        if scripts is None:
+            read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
+            if not read:
+                return "", ""
+            html, effective = read
+            if not jd._same_posting_url(url, effective):
+                return "", ""
+            parser = jd._JobHTMLIdentity()
+            parser.feed(html)
+            parser.close()
+            scripts = parser.structured
         source_identity = _manual_role_identity(url)
         if not source_identity:
             return "", ""
@@ -958,11 +983,8 @@ def _manual_posting_identity(url: str) -> tuple[str, str]:
                         and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
                              or witness["linkedin_id"] == source_identity["linkedin_id"]))
 
-        parser = jd._JobHTMLIdentity()
-        parser.feed(html)
-        parser.close()
         matches = []
-        for raw in parser.structured:
+        for raw in scripts:
             queue = [json.loads(raw)]
             while queue:
                 item = queue.pop()
@@ -986,23 +1008,34 @@ def _manual_posting_identity(url: str) -> tuple[str, str]:
         if len(matches) != 1:
             return "", ""
         posting = matches[0]
-        company = jd._employer_name(posting.get("hiringOrganization"))
-        title = posting.get("title")
-        if not isinstance(title, str):
-            return "", ""
-        title = " ".join(pg.analyze(title)["text"].split())
-        # Genuine General Application and Talent Pool postings have a
-        # job-specific title; generic form/navigation labels do not.
-        if (not company or jd._vendor_site_name(company)
-                or not title or len(title) > 120 or jd._GENERIC_HEADING.match(title)
-                or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
-                                r"application(?: form)?|job application(?: form)?|"
-                                r"submit(?: your)? (?:application|cv|resume))",
-                                title, re.I)):
-            return "", ""
-        return company, title
+        return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))
     except (ValueError, TypeError, AssertionError, RecursionError):
         return "", ""
+
+
+def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
+    """An exact native API pair augments, never replaces, page-only proof."""
+    source = _manual_role_identity(url)
+    proof = meta.get("native_record_identity")
+    if (source and source["ats"] in {"greenhouse", "ashby", "lever"}
+            and isinstance(proof, dict) and proof.get("source_url") == url):
+        api = _manual_identity_pair(proof.get("company"), proof.get("title"))
+        if all(api):
+            # No new HTTP request just to search for a conflict on the
+            # API-only early-return path. Reuse the reader's observed raw
+            # structured page data, not its merged display metadata.
+            scripts = proof.get("page_scripts")
+            if isinstance(scripts, list):
+                page = _manual_posting_identity(url, scripts=scripts)
+                if all(page) and tuple(v.casefold() for v in page) != tuple(
+                        v.casefold() for v in api):
+                    return "", ""
+            return api
+    # Never assemble incomplete pairs. An unbound or incomplete API record
+    # is not a competing witness and cannot invalidate valid page evidence.
+    scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
+    return (_manual_posting_identity(url, scripts=scripts)
+            if isinstance(scripts, list) else _manual_posting_identity(url))
 
 
 def _manual_update_display(stores, pk: str, updates: dict) -> bool:
@@ -2613,7 +2646,7 @@ def create_app() -> FastAPI:
             # the same original URL explicitly through this route.
             return {"ok": False, "error": "posting_reader_unavailable",
                     "retryable": True, "retry_after_seconds": 60}
-        page_company, title = _manual_posting_identity(read_url)
+        page_company, title = _manual_intake_identity(read_url, meta)
         if not page_company or not title:
             return {"ok": False, "error": "posting_identity_unresolved"}
         if (row and not funded_tag

@@ -1635,7 +1635,7 @@ def test_native_incomplete_pairs_never_assemble(
     if existing:
         old = JobRecord(company="Example Co", title="Old",
                         job_id=server._manual_role_identity(url)["job_id"],
-                        jd_url=url, ats=ats)
+                        jd_url=url, jd_text="old", ats=ats)
         assert env.tracking.put_new(old)
     before = deepcopy(env.tracking.rows)
     native_transport(url, ats, employer=employer, title=title,
@@ -1672,7 +1672,7 @@ def test_native_record_conflict_does_not_refresh_existing_row(env, native_transp
     url, ats = _NATIVE_CASES[3]
     old = JobRecord(company="Example Co", title="Old",
                     job_id=server._manual_role_identity(url)["job_id"],
-                    jd_url=url, ats=ats)
+                    jd_url=url, jd_text="old", ats=ats)
     assert env.tracking.put_new(old)
     before = deepcopy(env.tracking.rows)
     native_transport(url, ats, short=True, page_employer="Other Synthetic Co",
@@ -1698,7 +1698,7 @@ def test_native_record_refresh_retains_existing_key(env, native_transport):
 
 def test_embedded_native_record_does_not_authorize_custom_intake(env, native_transport):
     native, ats = _NATIVE_CASES[0]
-    custom = "https://careers.example.test/jobs/opening?gh_jid=4242"
+    custom = "https://careers.example-co.com/jobs/opening?gh_jid=4242"
     native_transport(native, ats, embedded_url=custom)
     assert _apply(env, custom).json() == {"ok": False, "error": "posting_identity_unresolved"}
     assert not env.tracking.rows and not env.runs

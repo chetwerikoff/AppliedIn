@@ -941,20 +941,38 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
     from tools import jd
 
     try:
+        source_identity = _manual_role_identity(url)
+        if not source_identity:
+            return "", ""
+        workday = source_identity["ats"] == "workday"
         if scripts is None:
-            read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
-            if not read:
-                return "", ""
-            html, effective = read
-            if not jd._same_posting_url(url, effective):
-                return "", ""
+            if workday:
+                page = jd._workday_http_page(url)
+                if page is None or not page[2]:
+                    return "", ""
+                html = page[0]
+                inspected = jd._guarded("", html, html_variants=[html], source_required=True)
+                guard = inspected["posting_guard"]
+                if (not jd.pg.valid(inspected["text"], guard)
+                        or guard.get("source_verified") is not True
+                        or "hidden_text_retained" in guard.get("reasons", [])
+                        or jd.is_removal_notice(inspected["text"])):
+                    return "", ""
+            else:
+                read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
+                if not read:
+                    return "", ""
+                html, effective = read
+                if not jd._same_posting_url(url, effective):
+                    return "", ""
             parser = jd._JobHTMLIdentity()
             parser.feed(html)
             parser.close()
             scripts = parser.structured
-        source_identity = _manual_role_identity(url)
-        if not source_identity:
-            return "", ""
+        if workday:
+            posting = jd._workday_page_posting(url, scripts)
+            return (_manual_identity_pair(posting["hiringOrganization"]["name"], posting["title"])
+                    if posting is not None else ("", ""))
 
         def same_witness(value: object) -> bool:
             if not isinstance(value, str) or not jd._same_posting_identity(url, value):
@@ -1015,6 +1033,9 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             return api
     # Never assemble incomplete pairs. An unbound or incomplete API record
     # is not a competing witness and cannot invalidate valid page evidence.
+    if (source and source["ats"] == "workday"
+            and "hidden_text_retained" in (meta.get("posting_guard") or {}).get("reasons", [])):
+        return "", ""
     scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
     return (_manual_posting_identity(url, scripts=scripts)
             if isinstance(scripts, list) else _manual_posting_identity(url))

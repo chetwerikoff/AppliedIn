@@ -128,11 +128,13 @@ class FakeReader:
         self.fail = False
         self.unverified = False
 
-    def page(self, url, headers):
+    def page(self, url, headers, *, redirect_hosts=None):
         employer = self.company if self.page_company is None else self.page_company
         title = self.title if self.page_title is None else self.page_title
         posting = {"@type": "JobPosting", "url": self.page_url or url,
                    "hiringOrganization": {"name": employer}, "title": title}
+        if ".myworkdayjobs.com/" in url:
+            posting["identifier"] = {"value": "JR0099"}
         structured = ("" if self.form_only else
                       '<script type="application/ld+json">' + json.dumps(posting) + "</script>")
         return ('<meta property="og:site_name" content="Unrelated Parent Brand">'
@@ -199,7 +201,7 @@ def _apply(env, url, **extra):
     ("https://jobs.ashbyhq.com/example-co/role-17", "ashby"),
     ("https://jobs.lever.co/example-co/role-17", "lever"),
     ("https://jobs.eu.lever.co/example-co/role-17", "lever"),
-    ("https://example-co.wd5.myworkdayjobs.com/External/job/Remote/R123", "workday"),
+    ("https://example-co.wd5.myworkdayjobs.com/External/job/Remote/Role_JR0099", "workday"),
     ("https://apply.workable.com/example-co/j/X1AB23", "workable"),
     ("https://example-co.eightfold.ai/careers/job/7788", "eightfold"),
     ("https://example-co.jobs.personio.de/job/4321", "personio"),
@@ -702,12 +704,12 @@ def test_legacy_applied_and_canonical_found_twins_refuse_without_mutation(env):
 
 def test_workday_canonical_pk_is_safe_for_single_segment_actions(env):
     """Every ordinary pk route must be able to address an admitted Workday row."""
-    url = "https://example-co.wd5.myworkdayjobs.com/External/job/Remote/R123"
+    url = "https://example-co.wd5.myworkdayjobs.com/External/job/Remote/Role_JR0099"
     result = _apply(env, url)
     assert result.json()["ok"] is True
     pk = result.json()["pk"]
     assert "/" not in pk
-    assert env.tracking.rows[pk]["job_id"].endswith(":Remote.R123")
+    assert env.tracking.rows[pk]["job_id"].endswith(":Remote.Role_JR0099")
     for template in (
         "/actions/queue-apply/{pk}",
         "/actions/apply-now/{pk}",
@@ -767,7 +769,7 @@ def test_tailor_completed_repeat_refuses_late_hold_before_restage(env):
     "https://example.homerun.co/role",
     "https://example.recruitee.com/platform-engineer",
     "https://careers.example-careers.com/role/1",
-    "https://example-co.wd3.myworkdayjobs.com/example/job/ROLE-1",
+    "https://example-co.wd3.myworkdayjobs.com/example/job/Role_JR0099",
 ])
 def test_apply_role_persists_source_employer_and_title_not_host(env, url):
     env.reader.company = "Example Co"
@@ -1519,7 +1521,8 @@ def native_transport(env, monkeypatch):
                 account_patch=None, job_patch=None, widget_patch=None,
                 failure=None, hidden=False, page_status=200, page_body=None,
                 wrong_effective=False, page_redirect=False,
-                page_posting_patch=None):
+                page_posting_patch=None, extra_page_postings=(),
+                page_roundtrip=False):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1594,8 +1597,11 @@ def native_transport(env, monkeypatch):
             posting = {"@type": "JobPosting", "url": page_url,
                        "hiringOrganization": {"name": page_employer},
                        "title": page_title}
+            if ats == "workday":
+                posting["identifier"] = {"value": "R-123456"}
             posting.update(page_posting_patch or {})
-            page += '<script type="application/ld+json">' + json.dumps(posting) + "</script>"
+            structured = [posting, *extra_page_postings] if extra_page_postings else posting
+            page += '<script type="application/ld+json">' + json.dumps(structured) + "</script>"
         if embedded_url:
             page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
         if page_body is None:
@@ -1637,9 +1643,11 @@ def native_transport(env, monkeypatch):
                     return httpx.Response(failure[1])
                 return httpx.Response(200, json=record)
             if requested == page_url:
-                if page_redirect:
+                if page_redirect or (page_roundtrip and foreign_page not in requests):
                     return httpx.Response(302, headers={"location": foreign_page})
                 return httpx.Response(page_status, text=page)
+            if page_roundtrip and requested == foreign_page:
+                return httpx.Response(302, headers={"location": page_url})
             if page_redirect and requested == foreign_page:
                 return httpx.Response(page_status, text=page)
             pytest.fail(f"unexpected synthetic HTTP request: {requested}")
@@ -2095,7 +2103,7 @@ def test_workable_hidden_text_cannot_mint_native_proof(env, native_transport, va
 # #461: synthetic CXS recurrence, with a requisition ID independent of the
 # posting path. Tenant branding is deliberately different from the employer.
 _WORKDAY_ROOT = "https://synthetic-tenant.wd3.myworkdayjobs.com"
-_WORKDAY_URL = _WORKDAY_ROOT + "/External/job/ROLE-1"
+_WORKDAY_URL = _WORKDAY_ROOT + "/External/job/Role_R-123456-1"
 _WORKDAY_PAGE_TITLE = "Synthetic Page Role"
 _WORKDAY_PAGE_COMPANY = "Example Page Co"
 
@@ -2279,6 +2287,7 @@ def test_workday_wrong_context_and_unverified_page_refuse_before_identity(
 @pytest.mark.parametrize("witness", [
     {},
     {"url": None, "mainEntityOfPage": {"@id": _WORKDAY_URL}},
+    {"url": None},
 ])
 def test_workday_structured_page_description_recovers_unreadable_shell(
         env, native_transport, detail, witness):
@@ -2306,7 +2315,7 @@ def test_workday_structured_page_description_recovers_unreadable_shell(
 @pytest.mark.parametrize("patch", [
     {"description": None},
     {"description": "<p>Loading...</p>"},
-    {"url": None},
+    {"identifier": None},
     {"url": _WORKDAY_ROOT + "/OtherSite/job/ROLE-1"},
     {"mainEntityOfPage": _WORKDAY_ROOT + "/External/job/OTHER"},
     {"hiringOrganization": None},
@@ -2378,7 +2387,7 @@ def test_workday_readable_cxs_uses_identity_only_page_shell(env, native_transpor
 
 @pytest.mark.parametrize("options", [
     {"page_employer": "", "page_title": ""},
-    {"page_posting_patch": {"url": None}},
+    {"page_posting_patch": {"identifier": None}},
     {"page_posting_patch": {"url": _WORKDAY_ROOT + "/OtherSite/job/ROLE-1"}},
     {"page_posting_patch": {"mainEntityOfPage": _WORKDAY_ROOT + "/External/job/OTHER"}},
     {"page_posting_patch": {"hiringOrganization": None}},
@@ -2400,6 +2409,63 @@ def test_workday_readable_cxs_shell_without_eligible_identity_refuses(
         expected.append(_WORKDAY_URL)
     if options.get("page_redirect"):
         expected.append(_WORKDAY_URL.replace("synthetic-tenant", "other-synthetic-tenant"))
+    assert requests == expected
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+# r02: a Workday page may omit URL-valued JSON-LD witnesses. The exact
+# requisition token and the actual HTTP page context bind the sole object.
+@pytest.mark.parametrize(("segment", "identifier"), [
+    ("Role_R-123456-1", "  r-123456  "),
+    ("Role_JR0099", " jr0099 "),
+    ("Role_R-123456-1-2", "R-123456-1"),
+])
+@pytest.mark.parametrize("page_body", ["Loading...", _WORKABLE_PAGE_TEXT])
+def test_workday_page_identifier_exact_match(env, native_transport, segment, identifier, page_body):
+    url = _WORKDAY_ROOT + "/External/job/" + segment
+    requests, endpoint = native_transport(
+        url, "workday", job_patch={"hiringOrganization": None},
+        page_body=page_body, page_employer=_WORKDAY_PAGE_COMPANY,
+        page_title=_WORKDAY_PAGE_TITLE,
+        page_posting_patch={"url": None, "identifier": {"value": identifier}})
+    result = _apply(env, url).json()
+    _assert_native_intake(env, url, "workday", result,
+                          company=_WORKDAY_PAGE_COMPANY, title=_WORKDAY_PAGE_TITLE)
+    assert requests == [endpoint, url]
+
+
+@pytest.mark.parametrize(("segment", "patch", "extra", "roundtrip"), [
+    ("Role_JR0099", {"identifier": {"value": "JR0088"}}, (), False),
+    ("Role_JR0099", {"identifier": {"value": "JR00990"}}, (), False),
+    ("Role_JR0099", {"identifier": {"value": "XJR0099"}}, (), False),
+    ("Role_JR0099", {"identifier": None}, (), False),
+    ("Role_JR0099", {"identifier": {"value": 99}}, (), False),
+    ("Role_JR0099", {"identifier": {"value": " "}}, (), False),
+    ("Role_JR0099", {"identifier": {"value": "JR0099"}},
+     ({"@type": "JobPosting", "identifier": {"value": "OTHER"}},), False),
+    ("Role_JR0099", {"identifier": {"value": "JR0099"}},
+     ({"@type": "JobPosting", "identifier": {"value": "JR0099"}},), False),
+    ("JR0099", {"identifier": {"value": "JR0099"}}, (), False),
+    ("Role_", {"identifier": {"value": "JR0099"}}, (), False),
+    ("Role_-1", {"identifier": {"value": "1"}}, (), False),
+    ("Role_JR0099", {"identifier": {"value": "JR0099"},
+                      "hiringOrganization": "Example Page Co"}, (), False),
+    ("Role_JR0099", {"identifier": {"value": "JR0099"}}, (), True),
+])
+def test_workday_page_identifier_invalid_refuses_without_effects(
+        env, native_transport, segment, patch, extra, roundtrip):
+    url = _WORKDAY_ROOT + "/External/job/" + segment
+    requests, endpoint = native_transport(
+        url, "workday", job_patch={"hiringOrganization": None},
+        page_body="Loading...", page_employer=_WORKDAY_PAGE_COMPANY,
+        page_title=_WORKDAY_PAGE_TITLE, page_posting_patch=patch,
+        extra_page_postings=extra, page_roundtrip=roundtrip)
+    assert _apply(env, url).json() == {"ok": False, "error": "posting_identity_unresolved"}
+    expected = [endpoint, url]
+    if roundtrip:
+        expected += [url.replace("synthetic-tenant", "other-synthetic-tenant"), url]
     assert requests == expected
     assert not env.tracking.rows and not env.runs
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls

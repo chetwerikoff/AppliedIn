@@ -841,6 +841,58 @@ def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _workday_page_posting(url: str, scripts: list[str]) -> dict | None:
+    """r02: bind the sole JobPosting to the requested requisition, not its slug.
+
+    Callers must establish the actual same-posting HTTP response first.
+    The page need not carry a URL in JSON-LD, but explicit conflicting URL
+    witnesses still cannot establish the requested posting.
+    """
+    segment = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
+    _, separator, token = segment.rpartition("_")
+    token = re.sub(r"-[0-9]+$", "", token, count=1)
+    if not separator or not token:
+        return None
+    postings = []
+    for raw in scripts:
+        queue = [json.loads(raw)]
+        while queue:
+            item = queue.pop()
+            if isinstance(item, list):
+                queue.extend(item)
+            elif isinstance(item, dict):
+                kind = item.get("@type")
+                if "JobPosting" in (kind if isinstance(kind, list) else [kind]):
+                    postings.append(item)
+                    if len(postings) > 1:
+                        return None
+                queue.extend(item.values())
+    if len(postings) != 1:
+        return None
+    posting = postings[0]
+    identifier = posting.get("identifier")
+    value = identifier.get("value") if isinstance(identifier, dict) else None
+    if not isinstance(value, str) or value.strip().casefold() != token.casefold():
+        return None
+    page = posting.get("mainEntityOfPage")
+    witnesses = [posting.get("url")]
+    if isinstance(page, dict):
+        witnesses.extend([page.get("@id"), page.get("url")])
+    else:
+        witnesses.append(page)
+    for witness in witnesses:
+        if witness is None or witness == "":
+            continue
+        if (not _valid_reader_url(witness) or not _same_posting_identity(url, witness)
+                or urlsplit(url).path.rstrip("/") != urlsplit(witness).path.rstrip("/")):
+            return None
+    employer = posting.get("hiringOrganization")
+    if (not isinstance(employer, dict) or not isinstance(employer.get("name"), str)
+            or not all(_posting_identity_pair(employer["name"], posting.get("title")))):
+        return None
+    return posting
+
+
 def _posting_page_metadata(html: str, url: str) -> dict:
     """JobPosting, then job-specific OG, then role heading on this HTTP page."""
     parser = _JobHTMLIdentity()
@@ -1332,12 +1384,7 @@ def _workday_page_description(url: str, html: str, hit: dict) -> dict | None:
     try:
         proof = {"page_scripts": []}
         _native_page_identity(url, proof, html)
-        # For description recovery, require the stricter exact posting URL,
-        # not the generic reader's possible middle-path slug rewrite.
-        posting = _bound_job_posting(
-            proof["page_scripts"],
-            lambda value: (_valid_reader_url(value) and _same_posting_url(url, value)
-                           and bool(_api_url(value))))
+        posting = _workday_page_posting(url, proof["page_scripts"])
         if posting is None or _api_incomplete(posting):
             return None
         company, title = _posting_identity_pair(
@@ -1365,13 +1412,11 @@ def _workday_page_description(url: str, html: str, hit: dict) -> dict | None:
 
 def _workday_intake_page(url: str) -> dict | None:
     """An independent HTTP page can recover a detail that cannot prove intake."""
-    from discovery.resolver import BROWSER_HEADERS
-
-    read = _get(url, BROWSER_HEADERS) or _get(url, {})
+    read = _workday_http_page(url)
     if read is None:
         return None
-    html, effective = read
-    if not _same_posting_url(url, effective):
+    html, effective, same_source = read
+    if not same_source:
         return None
     posting = _posting_page_metadata(html, url)
     hit = _guarded(posting.get("title", ""), html, html_variants=[html],
@@ -1441,9 +1486,13 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         return _public_ats(ats)
     from discovery.resolver import BROWSER_HEADERS
 
-    html_read = _get(url, BROWSER_HEADERS)
-    if html_read is None:
-        html_read = _get(url, {})
+    workday_page = _workday_http_page(url) if workday_intake else None
+    if workday_intake:
+        html_read = workday_page[:2] if workday_page is not None else None
+    else:
+        html_read = _get(url, BROWSER_HEADERS)
+        if html_read is None:
+            html_read = _get(url, {})
     if html_read is None:
         try:
             seen = _from_chrome(url, kind)
@@ -1469,7 +1518,8 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     # fetch stubs returning only HTML represent an exact URL response.
     html, effective_url = (html_read if isinstance(html_read, tuple)
                            else (html_read, url))
-    same_source = _same_posting_url(url, effective_url)
+    same_source = (_same_posting_url(url, effective_url)
+                   and (not workday_intake or workday_page[2]))
     if same_source and ats and ats.get("native_record_identity"):
         # Keep only the structured page input needed for intake's strict
         # existing JobPosting validator. A short-page fallback must not lose
@@ -1540,13 +1590,33 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
                 hit.pop("company", None)
             if ats.get("company"):
                 hit["company"] = ats["company"]
-    if workday_intake and same_source:
+    if workday_intake:
         proof = {"page_scripts": []}
-        _native_page_identity(url, proof, html)
+        if same_source and "hidden_text_retained" not in hit["posting_guard"]["reasons"]:
+            _native_page_identity(url, proof, html)
         hit["native_record_identity"] = proof
     return hit
 
-def _get(url: str, headers: dict) -> tuple[str, str] | None:
+
+def _workday_http_page(url: str) -> tuple[str, str, bool] | None:
+    """Keep the effective posting and the actual redirect chain for page proof."""
+    from discovery.resolver import BROWSER_HEADERS
+
+    redirect_hosts: list[str | None] = []
+    read = _get(url, BROWSER_HEADERS, redirect_hosts=redirect_hosts)
+    if read is None:
+        redirect_hosts.clear()
+        read = _get(url, {}, redirect_hosts=redirect_hosts)
+    if read is None:
+        return None
+    html, effective = read
+    same_source = (_same_posting_url(url, effective)
+                   and all(host == urlsplit(url).hostname for host in redirect_hosts))
+    return html, effective, same_source
+
+
+def _get(url: str, headers: dict, *,
+         redirect_hosts: list[str | None] | None = None) -> tuple[str, str] | None:
     """The page, or None when the server refused or the request failed.
 
     A non-2xx response used to be returned as if it were the posting. Meta's
@@ -1565,6 +1635,9 @@ def _get(url: str, headers: dict) -> tuple[str, str] | None:
     if not 200 <= r.status_code < 300:
         log.warning("JD fetch refused for %s: HTTP %s", url, r.status_code)
         return None
+    if redirect_hosts is not None:
+        redirect_hosts.extend(urlsplit(str(response.url)).hostname
+                              for response in r.history)
     return r.text, str(r.url)
 
 

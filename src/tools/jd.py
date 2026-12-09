@@ -314,6 +314,45 @@ def _workable_candidate_matches(candidate: object, account: str, code: str) -> b
         return False
 
 
+def _workable_intake_identity(url: str, meta: dict) -> dict:
+    """Bind the optional account/job pair to a guarded native widget read.
+
+    Ordinary JD reads stay single-request; missing identity is not a read
+    failure. The fixed endpoints and no-redirect transport bind the tenant.
+    """
+    parsed = _api_url(url)
+    guard = meta.get("posting_guard")
+    if (not parsed or parsed[0] != "workable"
+            or meta.get("source_kind") != "ats_html"
+            or not isinstance(guard, dict)
+            or guard.get("source_verified") is not True
+            or "hidden_text_retained" in guard.get("reasons", [])
+            or not matched_source_witness({"jd_url": url}, meta)):
+        return {}
+    account, code = parsed[4]["account"], parsed[4]["code"]
+    root = "https://apply.workable.com/api"
+    account_record = _workable_request(f"{root}/v1/accounts/{account}")
+    if not isinstance(account_record, dict):
+        return {}
+    uid, name = account_record.get("uid"), account_record.get("name")
+    if (not isinstance(uid, str) or not uid
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in uid)
+            or not isinstance(name, str) or not _employer_name(name)):
+        return {}
+    job = _workable_request(f"{root}/v2/accounts/{account}/jobs/{code}")
+    if (not isinstance(job, dict) or job.get("accountUid") != uid
+            or job.get("shortcode") != code
+            or not isinstance(job.get("title"), str) or not job["title"].strip()):
+        return {}
+    for field in ("url", "application_url", "shortlink", "applicationUrl"):
+        candidate = job.get(field)
+        if candidate is not None and candidate != "":
+            if (not isinstance(candidate, str) or not _valid_reader_url(candidate)
+                    or not _workable_candidate_matches(candidate, account, code)):
+                return {}
+    return {"source_url": url, "company": _employer_name(name), "title": job["title"]}
+
+
 def _site_name_of(url: str) -> str:
     """The page's own og:site_name, unless it only brands the ATS vendor."""
     read = _get(url, {})

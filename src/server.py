@@ -924,23 +924,9 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
 
 def _manual_identity_pair(company: object, title: object) -> tuple[str, str]:
     """Validate both posting-owned fields identically for either witness."""
-    import re
-    from tools import jd, posting_guard as pg
+    from tools import jd
 
-    company = jd._employer_name(company)
-    if not isinstance(title, str):
-        return "", ""
-    title = " ".join(pg.analyze(title)["text"].split())
-    # Genuine General Application and Talent Pool postings have a
-    # job-specific title; generic form/navigation labels do not.
-    if (not company or jd._vendor_site_name(company)
-            or not title or len(title) > 120 or jd._GENERIC_HEADING.match(title)
-            or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
-                            r"application(?: form)?|job application(?: form)?|"
-                            r"submit(?: your)? (?:application|cv|resume))",
-                            title, re.I)):
-        return "", ""
-    return company, title
+    return jd._posting_identity_pair(company, title)
 
 
 def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> tuple[str, str]:
@@ -1026,8 +1012,17 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             proof = jd._workable_intake_identity(url, meta)
             if isinstance(observed_scripts, list):
                 proof["page_scripts"] = observed_scripts
-    if (source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
-            and isinstance(proof, dict) and proof.get("source_url") == url):
+    native = source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
+    if source and source["ats"] == "workday":
+        parsed = jd._api_url(url)
+        guard = meta.get("posting_guard") or {}
+        native = (parsed and parsed[0] == "workday"
+                  and meta.get("source_kind") == "ats_html"
+                  and guard.get("source_verified") is True
+                  and "hidden_text_retained" not in guard.get("reasons", [])
+                  and jd.pg.valid(meta.get("text"), guard)
+                  and jd.matched_source_witness({"jd_url": url}, meta))
+    if (native and isinstance(proof, dict) and proof.get("source_url") == url):
         api = _manual_identity_pair(proof.get("company"), proof.get("title"))
         if all(api):
             # No new HTTP request just to search for a conflict on the
@@ -2633,7 +2628,7 @@ def create_app() -> FastAPI:
         # Exactly one existing reader call, before insert or success. A failed
         # read must not leave a placeholder pk or a source-unverified JD.
         try:
-            if identity["ats"] == "workable":
+            if identity["ats"] in {"workable", "workday"}:
                 meta = jd.fetch_jd_meta(read_url, kind="manual_intake")
             else:
                 meta = jd.fetch_jd_meta(read_url)

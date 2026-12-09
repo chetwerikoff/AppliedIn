@@ -416,7 +416,7 @@ def _site_name_of(url: str) -> str:
     return "" if _vendor_site_name(name, _OFFLINE_TLD(urlsplit(url).hostname or "").domain.casefold()) else name
 
 
-def _from_new_ats(url: str) -> dict | None:
+def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
     parsed = _api_url(url)
     if parsed is None:
         return None
@@ -443,8 +443,33 @@ def _from_new_ats(url: str) -> dict | None:
                 return None
             body = info.get("jobDescription")
             fragments = [body] if isinstance(body, str) else []
-            return _api_meta(original, str(info.get("title") or ""), fragments,
-                             company=info.get("hiringOrganization") or info.get("companyName"))
+            # The fixed endpoint plus exact externalPath binds the record. A
+            # Workday URL's slug is not necessarily its separate jobReqId.
+            # The current URL grammar exposes no independent requisition ID.
+            try:
+                bound = str(response.url) == endpoint
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                bound = False
+            if manual_intake and not bound:
+                # A stamped request URL cannot verify a foreign detail body.
+                return None
+            result = _api_meta(original, str(info.get("title") or ""), fragments,
+                               company=info.get("hiringOrganization") or info.get("companyName"))
+            if (result is not None and bound
+                    and "hidden_text_retained" not in result["posting_guard"].get("reasons", [])
+                    and not _unreadable(result["text"])
+                    and not is_removal_notice(result["text"])):
+                # Both alternatives are posting-owned fields. Contradictory
+                # usable employer names are not a complete native witness.
+                pairs = [_posting_identity_pair(info.get(field), info.get("title"))
+                         for field in ("hiringOrganization", "companyName")]
+                pairs = [pair for pair in pairs if all(pair)]
+                if pairs and all(pair[0].casefold() == pairs[0][0].casefold()
+                                 for pair in pairs):
+                    company, title = pairs[0]
+                    result["native_record_identity"] = {
+                        "source_url": original, "company": company, "title": title}
+            return result
         if vendor == "bamboohr":
             opening = ((payload.get("result") or {}).get("jobOpening")
                        if isinstance(payload, dict) else None)
@@ -769,6 +794,24 @@ def _employer_name(value: object) -> str:
             or re.search(r"(?:^|[\s_-])(?:careers|jobs|recruiting)$", name, re.I)):
         return ""
     return pg.analyze(name)["text"][:120].strip()
+
+
+def _posting_identity_pair(company: object, title: object) -> tuple[str, str]:
+    """Validate both posting-owned fields identically for either witness."""
+    company = _employer_name(company)
+    if not isinstance(title, str):
+        return "", ""
+    title = " ".join(pg.analyze(title)["text"].split())
+    # Genuine General Application and Talent Pool postings have a
+    # job-specific title; generic form/navigation labels do not.
+    if (not company or _vendor_site_name(company)
+            or not title or len(title) > 120 or _GENERIC_HEADING.match(title)
+            or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
+                            r"application(?: form)?|job application(?: form)?|"
+                            r"submit(?: your)? (?:application|cv|resume))",
+                            title, re.I)):
+        return "", ""
+    return company, title
 
 
 def _posting_page_metadata(html: str, url: str) -> dict:
@@ -1247,12 +1290,53 @@ def _usable_ats_fallback(url: str, ats: dict | None) -> bool:
                 and matched_source_witness({"jd_url": url}, ats))
 
 
+def _workday_intake_page(url: str) -> dict | None:
+    """An independent HTTP page can recover a detail that cannot prove intake."""
+    from discovery.resolver import BROWSER_HEADERS
+
+    read = _get(url, BROWSER_HEADERS) or _get(url, {})
+    if read is None:
+        return None
+    html, effective = read
+    if not _same_posting_url(url, effective):
+        return None
+    posting = _posting_page_metadata(html, url)
+    hit = _guarded(posting.get("title", ""), html, html_variants=[html],
+                   source_required=True, source_complete=True)
+    hit.update(source_kind="http_html", source_url=effective,
+               source_identity=_html_source_identity(html))
+    if posting.get("company"):
+        hit["company"] = posting["company"]
+    if (not pg.valid(hit["text"], hit["posting_guard"])
+            or not matched_source_witness({"jd_url": url}, hit)
+            or (_unreadable(hit["text"]) and not is_removal_notice(hit["text"]))):
+        return None
+    # The strict intake selector consumes only scripts from this actual read.
+    proof = {"page_scripts": []}
+    _native_page_identity(url, proof, html)
+    hit["native_record_identity"] = proof
+    return hit
+
+
 def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     """Guarded title, text, posting_guard and provenance for a posting."""
     if not _valid_reader_url(url):
         return _guarded("", "", source_required=True)
-    api_ats = _from_new_ats(url)
+    parsed = _api_url(url) if kind == "manual_intake" else None
+    workday_intake = bool(parsed and parsed[0] == "workday")
+    api_ats = (_from_new_ats(url, manual_intake=True) if workday_intake
+               else _from_new_ats(url))
     if api_ats is not None:
+        if (workday_intake and not api_ats.get("native_record_identity")
+                and not is_removal_notice(api_ats["text"])):
+            # Never let a non-removal loading shell preempt valid page proof.
+            # No new browser read on a previously successful CXS reader path.
+            page = _workday_intake_page(url)
+            if page is not None:
+                return page
+            # A failed independent read cannot supply identity via a later
+            # identity-only fetch. Preserve the original read/refusal reason.
+            api_ats["native_record_identity"] = {"page_scripts": []}
         return api_ats
     if kind == "manual_intake":
         detail = _workable_detail_fallback(url)
@@ -1366,6 +1450,10 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
                 hit.pop("company", None)
             if ats.get("company"):
                 hit["company"] = ats["company"]
+    if workday_intake and same_source:
+        proof = {"page_scripts": []}
+        _native_page_identity(url, proof, html)
+        hit["native_record_identity"] = proof
     return hit
 
 def _get(url: str, headers: dict) -> tuple[str, str] | None:

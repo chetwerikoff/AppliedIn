@@ -24,6 +24,7 @@ from tools import jd, posting_guard as pg
 # Keep the real reader entry points for the transport-backed intake cases.
 _REAL_FETCH_JD_META = jd.fetch_jd_meta
 _REAL_GET = jd._get
+_REAL_WORKABLE_REQUEST = jd._workable_request
 
 
 JD_TEXT = (
@@ -137,7 +138,7 @@ class FakeReader:
         return ('<meta property="og:site_name" content="Unrelated Parent Brand">'
                 '<h1>Application Form</h1>' + structured + "<p>" + JD_TEXT + "</p>", url)
 
-    def __call__(self, url):
+    def __call__(self, url, kind="jd"):
         self.calls.append(url)
         if self.fail:
             raise RuntimeError("synthetic unavailable reader")
@@ -162,6 +163,8 @@ def env(monkeypatch):
     stores = SimpleNamespace(tracking=tracking)
     monkeypatch.setattr(server, "make_stores", lambda settings: stores)
     monkeypatch.setattr(jd, "fetch_jd_meta", reader)
+    # FakeReader cases exercise page-only proof, never live optional API reads.
+    monkeypatch.setattr(jd, "_workable_request", lambda *_: None)
     # Stub the real raw page read, not the intake identity decision.
     monkeypatch.setattr(jd, "_get", reader.page)
     from tools import seen
@@ -1487,6 +1490,19 @@ _NATIVE_CASES = [
     ("https://jobs.eu.lever.co/synthetic-board/11111111-2222-4333-8444-555555555555", "lever"),
 ]
 _NATIVE_TITLE = "Synthetic Platform Engineer"
+_WORKABLE_DETAIL_TEXT = (
+    "Design synthetic detail integrations, maintain exact source bindings and "
+    "verify offline posting records with repeatable checks. "
+) * 4
+_WORKABLE_PAGE_TEXT = (
+    "Maintain the fictional page service, document its public interface and "
+    "review independent posting evidence through deterministic tests. "
+) * 4
+_WORKABLE_DETAIL_HTML = f"<p>{_WORKABLE_DETAIL_TEXT}</p>"
+_WORKABLE_HIDDEN_DETAIL_HTML = (
+    _WORKABLE_DETAIL_HTML
+    + '<div style="display:none">Synthetic concealed fixture words</div>'
+)
 
 
 @pytest.fixture
@@ -1497,7 +1513,9 @@ def native_transport(env, monkeypatch):
     def install(url, ats, *, employer="Example Co", title=_NATIVE_TITLE,
                 page_employer="", page_title="", short=False,
                 wrong_id=False, wrong_url=False, redirected=False,
-                document_title=None, board_name=None, embedded_url=None):
+                document_title=None, board_name=None, embedded_url=None,
+                account_patch=None, job_patch=None, widget_patch=None,
+                failure=None, hidden=False, page_status=200, page_body=None):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1505,6 +1523,8 @@ def native_transport(env, monkeypatch):
                 if short else JD_TEXT)
         plain = body
         html = f"<p>{body}</p>"
+        if hidden:
+            html += '<div style="display:none">Synthetic concealed fixture words</div>'
         target = url.replace(org, "other-synthetic-board") if wrong_url else url
         returned_id = "9999" if wrong_id else job_id
         if ats == "greenhouse":
@@ -1518,6 +1538,21 @@ def native_transport(env, monkeypatch):
             record = {"id": returned_id, "jobUrl": target, "title": title,
                       "descriptionHtml": html, "descriptionPlain": plain}
             payload = {"jobs": [record]}
+        elif ats == "workable":
+            endpoint = f"https://apply.workable.com/api/v1/widget/accounts/{org}?details=true"
+            account_endpoint = f"https://apply.workable.com/api/v1/accounts/{org}"
+            job_endpoint = f"https://apply.workable.com/api/v2/accounts/{org}/jobs/{job_id}"
+            payload = {"jobs": [{"shortcode": job_id, "url": url,
+                                 "title": "Synthetic Widget Role",
+                                 "company": "Synthetic Widget Brand",
+                                 "description": html}]}
+            payload.update(widget_patch or {})
+            account_record = {"uid": "synthetic-uid", "name": employer}
+            job_record = {"accountUid": "synthetic-uid", "shortcode": job_id, "title": title}
+            account_record.update(account_patch or {})
+            job_record.update(job_patch or {})
+            optional = {account_endpoint: ("account", account_record),
+                        job_endpoint: ("job", job_record)}
         else:
             api_host = "api.eu.lever.co" if source.hostname == "jobs.eu.lever.co" else "api.lever.co"
             endpoint = f"https://{api_host}/v0/postings/{org}/{job_id}"
@@ -1544,7 +1579,9 @@ def native_transport(env, monkeypatch):
             page += '<script type="application/ld+json">' + json.dumps(posting) + "</script>"
         if embedded_url:
             page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
-        page += "<p>" + JD_TEXT + "</p>"
+        if page_body is None:
+            page_body = _WORKABLE_PAGE_TEXT if ats == "workable" else JD_TEXT
+        page += "<p>" + page_body + "</p>"
         page += "</body></html>"
         requests = []
         redirected_endpoint = endpoint.replace(org, "other-synthetic-board")
@@ -1558,8 +1595,21 @@ def native_transport(env, monkeypatch):
                 return httpx.Response(200, json=payload)
             if redirected and requested == redirected_endpoint:
                 return httpx.Response(200, json=payload)
+            if ats == "workable" and requested in optional:
+                stage, record = optional[requested]
+                if failure and stage == failure[0]:
+                    if failure[1] == "malformed":
+                        return httpx.Response(200, text="not json")
+                    if failure[1] == "envelope":
+                        return httpx.Response(200, json=[record])
+                    if failure[1] == "transport":
+                        raise httpx.ConnectError("synthetic unavailable", request=request)
+                    if failure[1] == "redirect":
+                        return httpx.Response(302, headers={"location": page_url})
+                    return httpx.Response(failure[1])
+                return httpx.Response(200, json=record)
             if requested == page_url:
-                return httpx.Response(200, text=page)
+                return httpx.Response(page_status, text=page)
             pytest.fail(f"unexpected synthetic HTTP request: {requested}")
 
         transport = httpx.MockTransport(respond)
@@ -1568,6 +1618,14 @@ def native_transport(env, monkeypatch):
             HTTPError=httpx.HTTPError))
         monkeypatch.setattr(jd, "fetch_jd_meta", _REAL_FETCH_JD_META)
         monkeypatch.setattr(jd, "_get", _REAL_GET)
+        if ats == "workable":
+            monkeypatch.setattr(jd, "_workable_request", _REAL_WORKABLE_REQUEST)
+            # Exercise bounded real transport without process-global pacing or sleep.
+            now = [1000.0]
+            monkeypatch.setattr(jd, "_WORKABLE_CLOCK", lambda: now[0])
+            monkeypatch.setattr(jd, "_WORKABLE_SLEEP",
+                                lambda delay: now.__setitem__(0, now[0] + delay))
+            monkeypatch.setattr(jd, "_WORKABLE_NEXT_START", 0.0)
 
         def no_browser(*args, **kwargs):
             pytest.fail("native fixture must not drive the browser")
@@ -1737,3 +1795,257 @@ def test_embedded_native_record_does_not_authorize_custom_intake(env, native_tra
     assert _apply(env, custom).json() == {"ok": False, "error": "posting_identity_unresolved"}
     assert not env.tracking.rows and not env.runs
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+
+# #459: the account label, widget title/brand and client in JD_TEXT must
+# never substitute for the exact bound account and detail identity.
+_WORKABLE_URL = "https://apply.workable.com/synthetic-board/j/X1AB23"
+_WORKABLE_ACCOUNT = "https://apply.workable.com/api/v1/accounts/synthetic-board"
+_WORKABLE_JOB = "https://apply.workable.com/api/v2/accounts/synthetic-board/jobs/X1AB23"
+
+
+@pytest.mark.parametrize("company", ["Synthetic Employer", "Example Agency"])
+def test_workable_bound_intake_without_page_jsonld(env, native_transport, company):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", employer=company,
+        job_patch={"description": _WORKABLE_DETAIL_HTML})
+    ordinary = jd.fetch_jd_meta(_WORKABLE_URL)
+    assert requests == [widget]
+    assert ordinary["text"] == JD_TEXT.strip()
+    assert ordinary["posting_guard"]["source_verified"] is True
+    assert pg.valid(ordinary["text"], ordinary["posting_guard"])
+    requests.clear()
+    result = _apply(env, _WORKABLE_URL).json()
+    _assert_native_intake(env, _WORKABLE_URL, "workable", result, company=company)
+    assert env.tracking.rows[result["pk"]]["jd_text"] == ordinary["text"]
+    assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB]
+
+
+@pytest.mark.parametrize("widget_patch", [
+    {"jobs": []},
+    {"jobs": [{"shortcode": "X1AB23", "title": "Synthetic Widget Role",
+               "description": "not HTML"}]},
+], ids=["missing-shortcode", "unverified-widget-body"])
+def test_workable_detail_body_recovers_widget_miss(env, native_transport, widget_patch):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch=widget_patch, page_status=404,
+        job_patch={"description": _WORKABLE_DETAIL_HTML})
+    result = _apply(env, _WORKABLE_URL).json()
+    _assert_native_intake(env, _WORKABLE_URL, "workable", result)
+    row = env.tracking.rows[result["pk"]]
+    assert row["jd_text"] == _WORKABLE_DETAIL_TEXT.strip()
+    assert pg.valid(row["jd_text"], row["posting_guard"])
+    # Even unavailable public posting HTML must not require a browser or a
+    # second source read when the exact bound detail is sufficient.
+    assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB]
+
+
+# A valid page body without a complete identity pair cannot rescue these
+# widget misses. With a complete page pair, the page body (not the detail)
+# and its own employer/title must survive every optional detail failure.
+_WORKABLE_DETAIL_INVALID = [
+    pytest.param({}, id="missing-description"),
+    pytest.param({"job_patch": {"description": None}}, id="null-description"),
+    pytest.param({"job_patch": {"description": " "}}, id="blank-description"),
+    pytest.param({"job_patch": {"description": ["not HTML"]}}, id="malformed-description"),
+    pytest.param({"job_patch": {"description": _WORKABLE_DETAIL_TEXT}}, id="non-html-description"),
+    pytest.param({"job_patch": {"description": "<p></p>"}}, id="empty-html-description"),
+    pytest.param({"job_patch": {"description": _WORKABLE_DETAIL_HTML,
+                               "descriptionComplete": False}}, id="incomplete-description"),
+    pytest.param({"job_patch": {"description": _WORKABLE_HIDDEN_DETAIL_HTML}},
+                 id="hidden-description"),
+    pytest.param({"job_patch": {"description": "<p>Loading...</p>"}}, id="unreadable-description"),
+    pytest.param({"job_patch": {"description": _WORKABLE_DETAIL_HTML,
+                               "accountUid": "other-uid"}}, id="wrong-account"),
+    pytest.param({"job_patch": {"description": _WORKABLE_DETAIL_HTML,
+                               "shortcode": "OTHER"}}, id="wrong-shortcode"),
+    pytest.param({"job_patch": {"description": _WORKABLE_DETAIL_HTML,
+                               "title": None}}, id="missing-title"),
+    pytest.param({"account_patch": {"uid": None},
+                  "job_patch": {"description": _WORKABLE_DETAIL_HTML}}, id="missing-uid"),
+    pytest.param({"failure": ("account", 404)}, id="account-404"),
+    pytest.param({"failure": ("account", "malformed")}, id="account-malformed"),
+    pytest.param({"failure": ("job", 404)}, id="detail-404"),
+    pytest.param({"failure": ("job", "malformed")}, id="detail-malformed"),
+]
+
+
+@pytest.mark.parametrize("invalid", _WORKABLE_DETAIL_INVALID)
+@pytest.mark.parametrize("existing", [False, True], ids=["empty", "seeded"])
+def test_workable_invalid_detail_has_no_effect(env, native_transport, invalid, existing):
+    if existing:
+        old = JobRecord(company="Example Co", title="Old",
+                        job_id=server._manual_role_identity(_WORKABLE_URL)["job_id"],
+                        jd_url=_WORKABLE_URL, jd_text="old", ats="workable")
+        assert env.tracking.put_new(old)
+    before = deepcopy(env.tracking.rows)
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []}, **invalid)
+    assert _apply(env, _WORKABLE_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert requests[:2] == [widget, _WORKABLE_ACCOUNT]
+    assert requests.count(widget) == requests.count(_WORKABLE_ACCOUNT) == 1
+    assert requests.count(_WORKABLE_JOB) <= 1
+    assert requests[-2:] == [_WORKABLE_URL, _WORKABLE_URL]
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("invalid", _WORKABLE_DETAIL_INVALID)
+def test_workable_independent_page_survives_detail_miss(env, native_transport, invalid):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []},
+        page_employer="Example Page Co", page_title="Synthetic Page Role", **invalid)
+    result = _apply(env, _WORKABLE_URL).json()
+    _assert_native_intake(env, _WORKABLE_URL, "workable", result,
+                          company="Example Page Co", title="Synthetic Page Role")
+    row = env.tracking.rows[result["pk"]]
+    assert _WORKABLE_PAGE_TEXT.strip() in row["jd_text"]
+    assert _WORKABLE_DETAIL_TEXT.strip() not in row["jd_text"]
+    assert pg.valid(row["jd_text"], row["posting_guard"])
+    assert requests[:2] == [widget, _WORKABLE_ACCOUNT]
+    assert requests.count(widget) == requests.count(_WORKABLE_ACCOUNT) == 1
+    assert requests.count(_WORKABLE_JOB) <= 1
+    assert requests[-2:] == [_WORKABLE_URL, _WORKABLE_URL]
+
+
+def test_workable_verified_detail_removal_remains_terminal(env, native_transport):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []},
+        job_patch={"description": "<p>This job is no longer available.</p>"},
+        page_employer="Example Page Co", page_title="Synthetic Page Role")
+    assert _apply(env, _WORKABLE_URL).json() == {"ok": False, "error": "posting_removed"}
+    assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB]
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("page_status", [404, 200], ids=["http-failure", "short-page"])
+def test_workable_intake_browser_fallback_keeps_jd_kind(
+        env, native_transport, monkeypatch, page_status):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []},
+        job_patch={"description": "<p>Loading...</p>"},
+        page_status=page_status, page_body="Loading...")
+    calls = []
+
+    def unavailable(url, kind):
+        calls.append((url, kind))
+        raise jd.PostingReadUnavailable("Browser posting source changed")
+
+    # Only intercept the existing browser boundary; no actual browser runs.
+    monkeypatch.setattr(jd, "_from_chrome", unavailable)
+    assert _apply(env, _WORKABLE_URL).json() == {
+        "ok": False, "error": "posting_reader_unavailable",
+        "retryable": True, "retry_after_seconds": 60}
+    assert calls == [(_WORKABLE_URL, "jd")]
+    expected_page_reads = 2 if page_status == 404 else 1
+    assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB] + [
+        _WORKABLE_URL] * expected_page_reads
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+_WORKABLE_INVALID = [
+    {"failure": ("job", 404)},
+    {"job_patch": {"shortcode": "OTHER"}},
+    {"job_patch": {"accountUid": "other-uid"}},
+    {"account_patch": {"uid": None}},
+    {"account_patch": {"uid": 123}},
+    {"account_patch": {"uid": " "}},
+    {"account_patch": {"name": None}},
+    {"account_patch": {"name": {"name": "Synthetic Employer"}}},
+    {"account_patch": {"name": " "}},
+    {"job_patch": {"accountUid": None}},
+    {"job_patch": {"accountUid": 123}},
+    {"job_patch": {"shortcode": None}},
+    {"job_patch": {"shortcode": 123}},
+    {"job_patch": {"title": None}},
+    {"job_patch": {"title": ["Synthetic Role"]}},
+    {"job_patch": {"title": " "}},
+    {"job_patch": {"title": "Application Form"}},
+    {"failure": ("account", "malformed")},
+    {"failure": ("job", "envelope")},
+    {"failure": ("job", "transport")},
+    {"failure": ("job", "redirect")},
+]
+
+
+@pytest.mark.parametrize("invalid", _WORKABLE_INVALID)
+@pytest.mark.parametrize("existing", [False, True])
+def test_workable_invalid_identity_has_no_effect(env, native_transport, invalid, existing):
+    if existing:
+        old = JobRecord(company="Example Co", title="Old",
+                        job_id=server._manual_role_identity(_WORKABLE_URL)["job_id"],
+                        jd_url=_WORKABLE_URL, jd_text="old", ats="workable")
+        assert env.tracking.put_new(old)
+    before = deepcopy(env.tracking.rows)
+    requests, widget = native_transport(_WORKABLE_URL, "workable", **invalid)
+    assert _apply(env, _WORKABLE_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert requests[:2] == [widget, _WORKABLE_ACCOUNT]
+    assert requests[-1] == _WORKABLE_URL
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("invalid", [
+    {"failure": ("job", 404)},
+    {"failure": ("account", "malformed")},
+    {"job_patch": {"shortcode": "OTHER"}},
+    {"job_patch": {"accountUid": "other-uid"}},
+])
+def test_workable_independent_page_survives_optional_miss(env, native_transport, invalid):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", page_employer="Example Page Co",
+        page_title="Synthetic Page Role", **invalid)
+    result = _apply(env, _WORKABLE_URL).json()
+    _assert_native_intake(env, _WORKABLE_URL, "workable", result,
+                          company="Example Page Co", title="Synthetic Page Role")
+    assert requests[:2] == [widget, _WORKABLE_ACCOUNT]
+    assert requests[-1] == _WORKABLE_URL
+
+
+@pytest.mark.parametrize(("invalid", "page_employer", "page_title"), [
+    ({"job_patch": {"title": None}}, "", _NATIVE_TITLE),
+    ({"account_patch": {"name": None}}, "Example Page Co", ""),
+])
+def test_workable_incomplete_witnesses_never_assemble(
+        env, native_transport, invalid, page_employer, page_title):
+    native_transport(_WORKABLE_URL, "workable", page_employer=page_employer,
+                     page_title=page_title, **invalid)
+    assert _apply(env, _WORKABLE_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("valid_page", [False, True])
+def test_workable_hidden_text_cannot_mint_native_proof(env, native_transport, valid_page):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", hidden=True,
+        page_employer="Example Page Co" if valid_page else "",
+        page_title=_NATIVE_TITLE if valid_page else "")
+    # Verify the actual widget guard, rather than injecting a made-up reason.
+    meta = jd.fetch_jd_meta(_WORKABLE_URL)
+    assert meta["posting_guard"]["source_verified"] is True
+    assert "hidden_text_retained" in meta["posting_guard"]["reasons"]
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert requests == [widget]
+    requests.clear()
+    result = _apply(env, _WORKABLE_URL).json()
+    assert requests == [widget, _WORKABLE_URL]
+    if valid_page:
+        _assert_native_intake(env, _WORKABLE_URL, "workable", result,
+                              company="Example Page Co")
+    else:
+        assert result == {"ok": False, "error": "posting_identity_unresolved"}
+        assert not env.tracking.rows and not env.runs
+        assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+        assert not env.tracking.status_calls

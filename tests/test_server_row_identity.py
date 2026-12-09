@@ -2421,10 +2421,12 @@ def test_workday_readable_cxs_shell_without_eligible_identity_refuses(
     assert not env.tracking.status_calls
 
 
-# r02: a Workday page may omit URL-valued JSON-LD witnesses. The exact
-# requisition token and the actual HTTP page context bind the sole object.
+# r02/A2: a Workday page may omit URL-valued JSON-LD witnesses. Either
+# exact requisition token form and the actual HTTP page context bind the sole object.
 @pytest.mark.parametrize(("segment", "identifier"), [
+    ("Role_R-123456", "  r-123456  "),
     ("Role_R-123456-1", "  r-123456  "),
+    ("Role_R-123456-1", "R-123456-1"),
     ("Role_JR0099", " jr0099 "),
     ("Role_R-123456-1-2", "R-123456-1"),
 ])
@@ -2446,6 +2448,10 @@ def test_workday_page_identifier_exact_match(env, native_transport, segment, ide
     ("Role_JR0099", {"identifier": {"value": "JR0088"}}, (), False),
     ("Role_JR0099", {"identifier": {"value": "JR00990"}}, (), False),
     ("Role_JR0099", {"identifier": {"value": "XJR0099"}}, (), False),
+    ("Role_R-123456", {"identifier": {"value": "R-1234560"}}, (), False),
+    ("Role_R-123456", {"identifier": {"value": "R-12345"}}, (), False),
+    ("Role_R-123456-1-2", {"identifier": {"value": "R-123456"}}, (), False),
+    ("Role_-1", {"identifier": {"value": " "}}, (), False),
     ("Role_JR0099", {"identifier": None}, (), False),
     ("Role_JR0099", {"identifier": {"value": 99}}, (), False),
     ("Role_JR0099", {"identifier": {"value": " "}}, (), False),

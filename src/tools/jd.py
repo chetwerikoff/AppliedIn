@@ -842,7 +842,7 @@ def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
 
 
 def _workday_page_posting(url: str, scripts: list[str]) -> dict | None:
-    """r02: bind the sole JobPosting to the requested requisition, not its slug.
+    """r02/A2: bind the sole JobPosting to the requested requisition, not its slug.
 
     Callers must establish the actual same-posting HTTP response first.
     The page need not carry a URL in JSON-LD, but explicit conflicting URL
@@ -850,9 +850,11 @@ def _workday_page_posting(url: str, scripts: list[str]) -> dict | None:
     """
     segment = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
     _, separator, token = segment.rpartition("_")
-    token = re.sub(r"-[0-9]+$", "", token, count=1)
     if not separator or not token:
         return None
+    # A numeric tail can belong to the requisition itself or be a URL suffix.
+    # Only the two exact, nonempty forms are evidence; never strip repeatedly.
+    tokens = {token.casefold(), re.sub(r"-[0-9]+$", "", token, count=1).casefold()} - {""}
     postings = []
     for raw in scripts:
         queue = [json.loads(raw)]
@@ -872,7 +874,7 @@ def _workday_page_posting(url: str, scripts: list[str]) -> dict | None:
     posting = postings[0]
     identifier = posting.get("identifier")
     value = identifier.get("value") if isinstance(identifier, dict) else None
-    if not isinstance(value, str) or value.strip().casefold() != token.casefold():
+    if not isinstance(value, str) or value.strip().casefold() not in tokens:
         return None
     page = posting.get("mainEntityOfPage")
     witnesses = [posting.get("url")]

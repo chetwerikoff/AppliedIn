@@ -1518,7 +1518,8 @@ def native_transport(env, monkeypatch):
                 document_title=None, board_name=None, embedded_url=None,
                 account_patch=None, job_patch=None, widget_patch=None,
                 failure=None, hidden=False, page_status=200, page_body=None,
-                wrong_effective=False, page_redirect=False):
+                wrong_effective=False, page_redirect=False,
+                page_posting_patch=None):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1593,6 +1594,7 @@ def native_transport(env, monkeypatch):
             posting = {"@type": "JobPosting", "url": page_url,
                        "hiringOrganization": {"name": page_employer},
                        "title": page_title}
+            posting.update(page_posting_patch or {})
             page += '<script type="application/ld+json">' + json.dumps(posting) + "</script>"
         if embedded_url:
             page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
@@ -2263,5 +2265,80 @@ def test_workday_wrong_context_and_unverified_page_refuse_before_identity(
         "ok": False, "error": "posting_source_unverified"}
     assert requests == [endpoint, _WORKDAY_URL,
                         _WORKDAY_URL.replace("synthetic-tenant", "other-synthetic-tenant")]
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+# A Workday HTTP shell may expose a full posting description only in the
+# same explicitly bound JobPosting. A company/title pair alone is not a JD.
+@pytest.mark.parametrize("detail", [
+    {"failure": ("detail", 404)},
+    {"job_patch": {"externalPath": "/External/job/OTHER"}},
+    {"job_patch": {"jobDescription": "<p>Loading...</p>"}},
+])
+@pytest.mark.parametrize("witness", [
+    {},
+    {"url": None, "mainEntityOfPage": {"@id": _WORKDAY_URL}},
+])
+def test_workday_structured_page_description_recovers_unreadable_shell(
+        env, native_transport, detail, witness):
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday", **detail, page_body="Loading...",
+        page_employer=_WORKDAY_PAGE_COMPANY, page_title=_WORKDAY_PAGE_TITLE,
+        page_posting_patch={"description": f"<p>{JD_TEXT}</p>", **witness})
+    meta = jd.fetch_jd_meta(_WORKDAY_URL, kind="manual_intake")
+    assert requests == [endpoint, _WORKDAY_URL]
+    assert meta["source_kind"] == "http_html" and meta["source_url"] == _WORKDAY_URL
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": _WORKDAY_URL}, meta)
+    assert not jd._unreadable(meta["text"])
+    assert "hidden_text_retained" not in meta["posting_guard"]["reasons"]
+    assert server._manual_intake_identity(_WORKDAY_URL, meta) == (
+        _WORKDAY_PAGE_COMPANY, _WORKDAY_PAGE_TITLE)
+    requests.clear()
+    result = _apply(env, _WORKDAY_URL).json()
+    _assert_native_intake(env, _WORKDAY_URL, "workday", result,
+                          company=_WORKDAY_PAGE_COMPANY, title=_WORKDAY_PAGE_TITLE)
+    assert env.tracking.rows[result["pk"]]["jd_text"] == meta["text"]
+    assert requests == [endpoint, _WORKDAY_URL]
+
+
+@pytest.mark.parametrize("patch", [
+    {"description": None},
+    {"description": "<p>Loading...</p>"},
+    {"url": None},
+    {"url": _WORKDAY_ROOT + "/OtherSite/job/ROLE-1"},
+    {"mainEntityOfPage": _WORKDAY_ROOT + "/External/job/OTHER"},
+    {"hiringOrganization": None},
+    {"descriptionComplete": False},
+    {"description": "<p>" + JD_TEXT + "</p><div style='display:none'>"
+                    "Synthetic concealed fixture words must not become selected posting text"
+                    "</div>"},
+])
+def test_workday_structured_page_shell_without_eligible_description_refuses(
+        env, native_transport, patch):
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday", job_patch={"jobDescription": "<p>Loading...</p>"},
+        page_body="Loading...", page_employer=_WORKDAY_PAGE_COMPANY,
+        page_title=_WORKDAY_PAGE_TITLE,
+        page_posting_patch={"description": f"<p>{JD_TEXT}</p>", **patch})
+    assert _apply(env, _WORKDAY_URL).json() == {
+        "ok": False, "error": "posting_reader_unavailable",
+        "retryable": True, "retry_after_seconds": 60}
+    assert requests == [endpoint, _WORKDAY_URL]
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+def test_workday_structured_description_cannot_override_page_removal(
+        env, native_transport):
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday", job_patch={"jobDescription": "<p>Loading...</p>"},
+        page_body="This job is no longer available.",
+        page_employer=_WORKDAY_PAGE_COMPANY, page_title=_WORKDAY_PAGE_TITLE,
+        page_posting_patch={"description": f"<p>{JD_TEXT}</p>"})
+    assert _apply(env, _WORKDAY_URL).json() == {"ok": False, "error": "posting_removed"}
+    assert requests == [endpoint, _WORKDAY_URL]
     assert not env.tracking.rows and not env.runs
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls

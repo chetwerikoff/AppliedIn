@@ -969,31 +969,9 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
                         and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
                              or witness["linkedin_id"] == source_identity["linkedin_id"]))
 
-        matches = []
-        for raw in scripts:
-            queue = [json.loads(raw)]
-            while queue:
-                item = queue.pop()
-                if isinstance(item, list):
-                    queue.extend(item)
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                if isinstance(item.get("@graph"), list):
-                    queue.extend(item["@graph"])
-                kind = item.get("@type")
-                if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
-                    continue
-                page = item.get("mainEntityOfPage")
-                if isinstance(page, dict):
-                    page = page.get("@id") or page.get("url")
-                witnesses = [value for value in (item.get("url"), page)
-                             if value is not None and value != ""]
-                if witnesses and all(same_witness(value) for value in witnesses):
-                    matches.append(item)
-        if len(matches) != 1:
+        posting = jd._bound_job_posting(scripts, same_witness)
+        if posting is None:
             return "", ""
-        posting = matches[0]
         return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))
     except (ValueError, TypeError, AssertionError, RecursionError):
         return "", ""

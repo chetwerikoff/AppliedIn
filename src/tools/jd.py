@@ -814,6 +814,33 @@ def _posting_identity_pair(company: object, title: object) -> tuple[str, str]:
     return company, title
 
 
+def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
+    """Select exactly one JobPosting with all explicit URL witnesses bound."""
+    matches = []
+    for raw in scripts:
+        queue = [json.loads(raw)]
+        while queue:
+            item = queue.pop()
+            if isinstance(item, list):
+                queue.extend(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            if isinstance(item.get("@graph"), list):
+                queue.extend(item["@graph"])
+            kind = item.get("@type")
+            if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
+                continue
+            page = item.get("mainEntityOfPage")
+            if isinstance(page, dict):
+                page = page.get("@id") or page.get("url")
+            witnesses = [value for value in (item.get("url"), page)
+                         if value is not None and value != ""]
+            if witnesses and all(same_witness(value) for value in witnesses):
+                matches.append(item)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _posting_page_metadata(html: str, url: str) -> dict:
     """JobPosting, then job-specific OG, then role heading on this HTTP page."""
     parser = _JobHTMLIdentity()
@@ -1290,6 +1317,52 @@ def _usable_ats_fallback(url: str, ats: dict | None) -> bool:
                 and matched_source_witness({"jd_url": url}, ats))
 
 
+def _workday_page_description(url: str, html: str, hit: dict) -> dict | None:
+    """Recover only a guarded description from the exact page's own JobPosting.
+
+    A client-rendered shell can carry its description in JSON-LD. The script
+    itself is not visible JD text: inspect the description as a separate HTML
+    variant, without using unrelated structured data or the rejected CXS body.
+    """
+    if (not pg.valid(hit["text"], hit["posting_guard"])
+            or not matched_source_witness({"jd_url": url}, hit)
+            or "hidden_text_retained" in hit["posting_guard"]["reasons"]
+            or not _unreadable(hit["text"]) or is_removal_notice(hit["text"])):
+        return None
+    try:
+        proof = {"page_scripts": []}
+        _native_page_identity(url, proof, html)
+        # For description recovery, require the stricter exact posting URL,
+        # not the generic reader's possible middle-path slug rewrite.
+        posting = _bound_job_posting(
+            proof["page_scripts"],
+            lambda value: (_valid_reader_url(value) and _same_posting_url(url, value)
+                           and bool(_api_url(value))))
+        if posting is None or _api_incomplete(posting):
+            return None
+        company, title = _posting_identity_pair(
+            posting.get("hiringOrganization"), posting.get("title"))
+        description = posting.get("description")
+        if not company or not title or not _html_piece(description):
+            return None
+        text = _text(description)
+        if not text.strip():
+            return None
+        recovered = _guarded(title, text, html_variants=[html, description],
+                             source_required=True, source_complete=True)
+        guard = recovered["posting_guard"]
+        if (not pg.valid(recovered["text"], guard)
+                or guard.get("source_verified") is not True
+                or "hidden_text_retained" in guard.get("reasons", [])
+                or _unreadable(recovered["text"])
+                or is_removal_notice(recovered["text"])):
+            return None
+        return {**hit, **recovered, "company": company,
+                "native_record_identity": proof}
+    except (ValueError, TypeError, AssertionError, RecursionError):
+        return None
+
+
 def _workday_intake_page(url: str) -> dict | None:
     """An independent HTTP page can recover a detail that cannot prove intake."""
     from discovery.resolver import BROWSER_HEADERS
@@ -1308,9 +1381,10 @@ def _workday_intake_page(url: str) -> dict | None:
     if posting.get("company"):
         hit["company"] = posting["company"]
     if (not pg.valid(hit["text"], hit["posting_guard"])
-            or not matched_source_witness({"jd_url": url}, hit)
-            or (_unreadable(hit["text"]) and not is_removal_notice(hit["text"]))):
+            or not matched_source_witness({"jd_url": url}, hit)):
         return None
+    if _unreadable(hit["text"]) and not is_removal_notice(hit["text"]):
+        return _workday_page_description(url, html, hit)
     # The strict intake selector consumes only scripts from this actual read.
     proof = {"page_scripts": []}
     _native_page_identity(url, proof, html)
@@ -1408,6 +1482,10 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if (is_removal_notice(hit["text"])
             and matched_source_witness({"jd_url": url}, hit)):
         return hit
+    if workday_intake and same_source:
+        recovered = _workday_page_description(url, html, hit)
+        if recovered is not None:
+            return recovered
     if len(hit["text"]) < 400:
         try:
             seen = _from_chrome(url, kind)

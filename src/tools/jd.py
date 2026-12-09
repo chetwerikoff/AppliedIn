@@ -344,6 +344,16 @@ def _workable_detail_fallback(url: str) -> dict | None:
     result = _api_meta(url, job["title"], [job["description"]], company=name)
     if result is None:
         return None
+    guard = result["posting_guard"]
+    # A valid guard is not sufficient for native identity: hidden retained
+    # content must not authorize intake. Let the independent page reader try.
+    if (guard.get("source_verified") is not True
+            or "hidden_text_retained" in guard.get("reasons", [])):
+        return None
+    # Keep verified removals terminal at the existing server check, but a
+    # loading/error shell must not preempt an independently readable page.
+    if _unreadable(result["text"]) and not is_removal_notice(result["text"]):
+        return None
     result["native_record_identity"] = {
         "source_url": url, "company": _employer_name(name), "title": job["title"],
         "workable_detail_fallback": True,
@@ -1248,6 +1258,9 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         detail = _workable_detail_fallback(url)
         if detail is not None:
             return detail
+        # Intake selects optional HTTP evidence, not a new browser session
+        # kind. Preserve JD read-race handling and Stop-session cleanup.
+        kind = "jd"
     ats = _from_ats(url)
     if ats and ats.get("_ashby_body_length", len(ats["text"])) > 200:
         proof = ats.get("native_record_identity")

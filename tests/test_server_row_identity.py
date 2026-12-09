@@ -1063,19 +1063,25 @@ def test_applied_alias_conflict_keeps_ambiguity_not_duplicate(env):
     assert env.tracking.rows == before and env.runs == [a["pk"], b["pk"]]
 
 
-def test_short_workday_identity_is_stable_across_decorations(env):
-    url = "https://example-co.wd3.myworkdayjobs.com/example/job/ROLE-1"
+@pytest.mark.parametrize("segment", ["Role_JR0099", "Role_JR0099-1"])
+def test_short_workday_identity_is_stable_across_decorations(env, segment):
+    # FakeReader's JobPosting identifies JR0099. The URL must carry that
+    # exact requisition token, while the durable row ID keeps the full slug.
+    url = f"https://example-co.wd3.myworkdayjobs.com/example/job/{segment}"
     identity = server._manual_role_identity(url)
     assert identity["ats"] == "workday"
-    assert identity["job_id"] == "workday:example-co:example:ROLE-1"
+    assert identity["job_id"] == f"workday:example-co:example:{segment}"
     assert server._manual_role_identity(url + "/?utm_source=fake")["job_id"] == identity["job_id"]
-    first = _apply(env, url)
-    second = _apply(env, url + "/?utm_source=fake")
-    assert first.json()["ok"] and second.json()["ok"]
-    assert first.json()["pk"] == second.json()["pk"]
+    first = _apply(env, url).json()
+    assert first["ok"], first
+    second = _apply(env, url + "/?utm_source=fake").json()
+    assert second["ok"], second
+    assert first["pk"] == second["pk"]
     assert len(env.tracking.rows) == 1
-    for malformed in (url.replace("/job/ROLE-1", "/job/../../ROLE-1"),
-                      url.replace("/job/ROLE-1", "/jobs/ROLE-1")):
+    assert env.tracking.rows[first["pk"]]["job_id"] == identity["job_id"]
+    assert env.runs == [first["pk"]]
+    for malformed in (url.replace(f"/job/{segment}", f"/job/../../{segment}"),
+                      url.replace(f"/job/{segment}", f"/jobs/{segment}")):
         assert server._manual_role_identity(malformed) is None
 
 

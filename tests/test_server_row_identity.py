@@ -2342,3 +2342,65 @@ def test_workday_structured_description_cannot_override_page_removal(
     assert requests == [endpoint, _WORKDAY_URL]
     assert not env.tracking.rows and not env.runs
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+
+
+def test_workday_readable_cxs_uses_identity_only_page_shell(env, native_transport):
+    # The page need not duplicate the already-verified CXS description.
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday", job_patch={"hiringOrganization": None},
+        page_body="Loading...", page_employer=_WORKDAY_PAGE_COMPANY,
+        page_title=_WORKDAY_PAGE_TITLE)
+    ordinary = jd.fetch_jd_meta(_WORKDAY_URL)
+    assert requests == [endpoint]
+    assert not jd._unreadable(ordinary["text"])
+    assert not ordinary.get("native_record_identity")
+    requests.clear()
+    meta = jd.fetch_jd_meta(_WORKDAY_URL, kind="manual_intake")
+    assert requests == [endpoint, _WORKDAY_URL]
+    assert meta["source_kind"] == "ats_html" and meta["source_url"] == _WORKDAY_URL
+    assert meta["text"] == ordinary["text"]
+    assert meta["posting_guard"] == ordinary["posting_guard"]
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": _WORKDAY_URL}, meta)
+    assert "hidden_text_retained" not in meta["posting_guard"]["reasons"]
+    assert server._manual_intake_identity(_WORKDAY_URL, meta) == (
+        _WORKDAY_PAGE_COMPANY, _WORKDAY_PAGE_TITLE)
+    assert requests == [endpoint, _WORKDAY_URL]
+    requests.clear()
+    result = _apply(env, _WORKDAY_URL).json()
+    _assert_native_intake(env, _WORKDAY_URL, "workday", result,
+                          company=_WORKDAY_PAGE_COMPANY, title=_WORKDAY_PAGE_TITLE)
+    row = env.tracking.rows[result["pk"]]
+    assert row["jd_text"] == ordinary["text"]
+    assert pg.valid(row["jd_text"], row["posting_guard"])
+    assert requests == [endpoint, _WORKDAY_URL]
+
+
+@pytest.mark.parametrize("options", [
+    {"page_employer": "", "page_title": ""},
+    {"page_posting_patch": {"url": None}},
+    {"page_posting_patch": {"url": _WORKDAY_ROOT + "/OtherSite/job/ROLE-1"}},
+    {"page_posting_patch": {"mainEntityOfPage": _WORKDAY_ROOT + "/External/job/OTHER"}},
+    {"page_posting_patch": {"hiringOrganization": None}},
+    {"page_status": 404},
+    {"page_redirect": True},
+    {"hidden": True},
+])
+def test_workday_readable_cxs_shell_without_eligible_identity_refuses(
+        env, native_transport, options):
+    kwargs = {"page_employer": _WORKDAY_PAGE_COMPANY, "page_title": _WORKDAY_PAGE_TITLE,
+              **options}
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday", job_patch={"hiringOrganization": None},
+        page_body="Loading...", **kwargs)
+    assert _apply(env, _WORKDAY_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    expected = [endpoint, _WORKDAY_URL]
+    if options.get("page_status") == 404:
+        expected.append(_WORKDAY_URL)
+    if options.get("page_redirect"):
+        expected.append(_WORKDAY_URL.replace("synthetic-tenant", "other-synthetic-tenant"))
+    assert requests == expected
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls

@@ -1384,7 +1384,11 @@ def _workday_intake_page(url: str) -> dict | None:
             or not matched_source_witness({"jd_url": url}, hit)):
         return None
     if _unreadable(hit["text"]) and not is_removal_notice(hit["text"]):
-        return _workday_page_description(url, html, hit)
+        recovered = _workday_page_description(url, html, hit)
+        if recovered is not None:
+            return recovered
+    # A shell without readable text may still carry independent identity.
+    # The caller may retain it only alongside a qualifying CXS description.
     # The strict intake selector consumes only scripts from this actual read.
     proof = {"page_scripts": []}
     _native_page_identity(url, proof, html)
@@ -1406,11 +1410,19 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             # Never let a non-removal loading shell preempt valid page proof.
             # No new browser read on a previously successful CXS reader path.
             page = _workday_intake_page(url)
+            proof = {"page_scripts": []}
             if page is not None:
-                return page
-            # A failed independent read cannot supply identity via a later
-            # identity-only fetch. Preserve the original read/refusal reason.
-            api_ats["native_record_identity"] = {"page_scripts": []}
+                if not _unreadable(page["text"]) or is_removal_notice(page["text"]):
+                    return page
+                # The already-readable CXS body need not be replaced by the
+                # hosted shell to use that page's independently bound pair.
+                if (_usable_ats_fallback(url, api_ats)
+                        and "hidden_text_retained" not in api_ats["posting_guard"]["reasons"]
+                        and "hidden_text_retained" not in page["posting_guard"]["reasons"]):
+                    proof = page["native_record_identity"]
+            # Never re-fetch a failed or unbound page just to obtain identity.
+            # Preserve the original CXS text, guard and source witness.
+            api_ats["native_record_identity"] = proof
         return api_ats
     if kind == "manual_intake":
         detail = _workable_detail_fallback(url)

@@ -314,6 +314,43 @@ def _workable_candidate_matches(candidate: object, account: str, code: str) -> b
         return False
 
 
+def _workable_detail_fallback(url: str) -> dict | None:
+    """Read a complete bound detail only for manual intake after a widget miss."""
+    parsed = _api_url(url)
+    if not parsed or parsed[0] != "workable":
+        return None
+    account, code = parsed[4]["account"], parsed[4]["code"]
+    root = "https://apply.workable.com/api"
+    account_record = _workable_request(f"{root}/v1/accounts/{account}")
+    if not isinstance(account_record, dict):
+        return None
+    uid, name = account_record.get("uid"), account_record.get("name")
+    if (not isinstance(uid, str) or not uid
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in uid)
+            or not isinstance(name, str) or not _employer_name(name)):
+        return None
+    job = _workable_request(f"{root}/v2/accounts/{account}/jobs/{code}")
+    if (not isinstance(job, dict) or _api_incomplete(job)
+            or job.get("accountUid") != uid or job.get("shortcode") != code
+            or not isinstance(job.get("title"), str) or not job["title"].strip()
+            or not isinstance(job.get("description"), str)):
+        return None
+    for field in ("url", "application_url", "shortlink", "applicationUrl"):
+        candidate = job.get(field)
+        if candidate is not None and candidate != "":
+            if (not isinstance(candidate, str) or not _valid_reader_url(candidate)
+                    or not _workable_candidate_matches(candidate, account, code)):
+                return None
+    result = _api_meta(url, job["title"], [job["description"]], company=name)
+    if result is None:
+        return None
+    result["native_record_identity"] = {
+        "source_url": url, "company": _employer_name(name), "title": job["title"],
+        "workable_detail_fallback": True,
+    }
+    return result
+
+
 def _workable_intake_identity(url: str, meta: dict) -> dict:
     """Bind the optional account/job pair to a guarded native widget read.
 
@@ -1207,6 +1244,10 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     api_ats = _from_new_ats(url)
     if api_ats is not None:
         return api_ats
+    if kind == "manual_intake":
+        detail = _workable_detail_fallback(url)
+        if detail is not None:
+            return detail
     ats = _from_ats(url)
     if ats and ats.get("_ashby_body_length", len(ats["text"])) > 200:
         proof = ats.get("native_record_identity")

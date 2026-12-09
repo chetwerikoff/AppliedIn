@@ -1020,10 +1020,12 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
     source = _manual_role_identity(url)
     proof = meta.get("native_record_identity")
     if source and source["ats"] == "workable":
-        observed_scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
-        proof = jd._workable_intake_identity(url, meta)
-        if isinstance(observed_scripts, list):
-            proof["page_scripts"] = observed_scripts
+        if (not isinstance(proof, dict)
+                or proof.get("workable_detail_fallback") is not True):
+            observed_scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
+            proof = jd._workable_intake_identity(url, meta)
+            if isinstance(observed_scripts, list):
+                proof["page_scripts"] = observed_scripts
     if (source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
             and isinstance(proof, dict) and proof.get("source_url") == url):
         api = _manual_identity_pair(proof.get("company"), proof.get("title"))
@@ -2631,7 +2633,10 @@ def create_app() -> FastAPI:
         # Exactly one existing reader call, before insert or success. A failed
         # read must not leave a placeholder pk or a source-unverified JD.
         try:
-            meta = jd.fetch_jd_meta(read_url)
+            if identity["ats"] == "workable":
+                meta = jd.fetch_jd_meta(read_url, kind="manual_intake")
+            else:
+                meta = jd.fetch_jd_meta(read_url)
         except jd.PostingReadUnavailable:
             # No new row exists to hold a retry deadline. The caller can retry
             # this same source URL through this route after a bounded delay;

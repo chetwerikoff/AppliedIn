@@ -138,7 +138,7 @@ class FakeReader:
         return ('<meta property="og:site_name" content="Unrelated Parent Brand">'
                 '<h1>Application Form</h1>' + structured + "<p>" + JD_TEXT + "</p>", url)
 
-    def __call__(self, url):
+    def __call__(self, url, kind="jd"):
         self.calls.append(url)
         if self.fail:
             raise RuntimeError("synthetic unavailable reader")
@@ -1501,7 +1501,8 @@ def native_transport(env, monkeypatch):
                 page_employer="", page_title="", short=False,
                 wrong_id=False, wrong_url=False, redirected=False,
                 document_title=None, board_name=None, embedded_url=None,
-                account_patch=None, job_patch=None, failure=None, hidden=False):
+                account_patch=None, job_patch=None, widget_patch=None,
+                failure=None, hidden=False):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1532,6 +1533,7 @@ def native_transport(env, monkeypatch):
                                  "title": "Synthetic Widget Role",
                                  "company": "Synthetic Widget Brand",
                                  "description": html}]}
+            payload.update(widget_patch or {})
             account_record = {"uid": "synthetic-uid", "name": employer}
             job_record = {"accountUid": "synthetic-uid", "shortcode": job_id, "title": title}
             account_record.update(account_patch or {})
@@ -1794,6 +1796,28 @@ def test_workable_bound_intake_without_page_jsonld(env, native_transport, compan
     result = _apply(env, _WORKABLE_URL).json()
     _assert_native_intake(env, _WORKABLE_URL, "workable", result, company=company)
     assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB]
+
+
+def test_workable_detail_body_recovers_widget_miss(env, native_transport):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []},
+        job_patch={"description": f"<p>{JD_TEXT}</p>"})
+    result = _apply(env, _WORKABLE_URL).json()
+    _assert_native_intake(env, _WORKABLE_URL, "workable", result)
+    assert requests == [widget, _WORKABLE_ACCOUNT, _WORKABLE_JOB]
+
+
+def test_workable_detail_without_verified_body_cannot_recover_widget_miss(
+        env, native_transport):
+    requests, widget = native_transport(
+        _WORKABLE_URL, "workable", widget_patch={"jobs": []})
+    result = _apply(env, _WORKABLE_URL).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert requests.count(widget) >= 1
+    assert requests.count(_WORKABLE_ACCOUNT) >= 1
+    assert requests.count(_WORKABLE_JOB) >= 1
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
 
 
 _WORKABLE_INVALID = [

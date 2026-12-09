@@ -924,23 +924,9 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
 
 def _manual_identity_pair(company: object, title: object) -> tuple[str, str]:
     """Validate both posting-owned fields identically for either witness."""
-    import re
-    from tools import jd, posting_guard as pg
+    from tools import jd
 
-    company = jd._employer_name(company)
-    if not isinstance(title, str):
-        return "", ""
-    title = " ".join(pg.analyze(title)["text"].split())
-    # Genuine General Application and Talent Pool postings have a
-    # job-specific title; generic form/navigation labels do not.
-    if (not company or jd._vendor_site_name(company)
-            or not title or len(title) > 120 or jd._GENERIC_HEADING.match(title)
-            or re.fullmatch(r"(?:apply(?: now| for this job| for this role)?|"
-                            r"application(?: form)?|job application(?: form)?|"
-                            r"submit(?: your)? (?:application|cv|resume))",
-                            title, re.I)):
-        return "", ""
-    return company, title
+    return jd._posting_identity_pair(company, title)
 
 
 def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> tuple[str, str]:
@@ -955,20 +941,38 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
     from tools import jd
 
     try:
+        source_identity = _manual_role_identity(url)
+        if not source_identity:
+            return "", ""
+        workday = source_identity["ats"] == "workday"
         if scripts is None:
-            read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
-            if not read:
-                return "", ""
-            html, effective = read
-            if not jd._same_posting_url(url, effective):
-                return "", ""
+            if workday:
+                page = jd._workday_http_page(url)
+                if page is None or not page[2]:
+                    return "", ""
+                html = page[0]
+                inspected = jd._guarded("", html, html_variants=[html], source_required=True)
+                guard = inspected["posting_guard"]
+                if (not jd.pg.valid(inspected["text"], guard)
+                        or guard.get("source_verified") is not True
+                        or "hidden_text_retained" in guard.get("reasons", [])
+                        or jd.is_removal_notice(inspected["text"])):
+                    return "", ""
+            else:
+                read = jd._get(url, BROWSER_HEADERS) or jd._get(url, {})
+                if not read:
+                    return "", ""
+                html, effective = read
+                if not jd._same_posting_url(url, effective):
+                    return "", ""
             parser = jd._JobHTMLIdentity()
             parser.feed(html)
             parser.close()
             scripts = parser.structured
-        source_identity = _manual_role_identity(url)
-        if not source_identity:
-            return "", ""
+        if workday:
+            posting = jd._workday_page_posting(url, scripts)
+            return (_manual_identity_pair(posting["hiringOrganization"]["name"], posting["title"])
+                    if posting is not None else ("", ""))
 
         def same_witness(value: object) -> bool:
             if not isinstance(value, str) or not jd._same_posting_identity(url, value):
@@ -983,31 +987,9 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
                         and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
                              or witness["linkedin_id"] == source_identity["linkedin_id"]))
 
-        matches = []
-        for raw in scripts:
-            queue = [json.loads(raw)]
-            while queue:
-                item = queue.pop()
-                if isinstance(item, list):
-                    queue.extend(item)
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                if isinstance(item.get("@graph"), list):
-                    queue.extend(item["@graph"])
-                kind = item.get("@type")
-                if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
-                    continue
-                page = item.get("mainEntityOfPage")
-                if isinstance(page, dict):
-                    page = page.get("@id") or page.get("url")
-                witnesses = [value for value in (item.get("url"), page)
-                             if value is not None and value != ""]
-                if witnesses and all(same_witness(value) for value in witnesses):
-                    matches.append(item)
-        if len(matches) != 1:
+        posting = jd._bound_job_posting(scripts, same_witness)
+        if posting is None:
             return "", ""
-        posting = matches[0]
         return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))
     except (ValueError, TypeError, AssertionError, RecursionError):
         return "", ""
@@ -1026,8 +1008,17 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             proof = jd._workable_intake_identity(url, meta)
             if isinstance(observed_scripts, list):
                 proof["page_scripts"] = observed_scripts
-    if (source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
-            and isinstance(proof, dict) and proof.get("source_url") == url):
+    native = source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
+    if source and source["ats"] == "workday":
+        parsed = jd._api_url(url)
+        guard = meta.get("posting_guard") or {}
+        native = (parsed and parsed[0] == "workday"
+                  and meta.get("source_kind") == "ats_html"
+                  and guard.get("source_verified") is True
+                  and "hidden_text_retained" not in guard.get("reasons", [])
+                  and jd.pg.valid(meta.get("text"), guard)
+                  and jd.matched_source_witness({"jd_url": url}, meta))
+    if (native and isinstance(proof, dict) and proof.get("source_url") == url):
         api = _manual_identity_pair(proof.get("company"), proof.get("title"))
         if all(api):
             # No new HTTP request just to search for a conflict on the
@@ -1042,6 +1033,9 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             return api
     # Never assemble incomplete pairs. An unbound or incomplete API record
     # is not a competing witness and cannot invalidate valid page evidence.
+    if (source and source["ats"] == "workday"
+            and "hidden_text_retained" in (meta.get("posting_guard") or {}).get("reasons", [])):
+        return "", ""
     scripts = proof.get("page_scripts") if isinstance(proof, dict) else None
     return (_manual_posting_identity(url, scripts=scripts)
             if isinstance(scripts, list) else _manual_posting_identity(url))
@@ -2633,7 +2627,7 @@ def create_app() -> FastAPI:
         # Exactly one existing reader call, before insert or success. A failed
         # read must not leave a placeholder pk or a source-unverified JD.
         try:
-            if identity["ats"] == "workable":
+            if identity["ats"] in {"workable", "workday"}:
                 meta = jd.fetch_jd_meta(read_url, kind="manual_intake")
             else:
                 meta = jd.fetch_jd_meta(read_url)

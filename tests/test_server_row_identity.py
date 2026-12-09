@@ -1152,7 +1152,9 @@ def test_apply_role_decision_unchanged_and_cheaper_than_per_call_extractor(
         return result, time.thread_time() - start
 
     server._offline_tld_extract.cache_clear()
-    server._offline_tld_extract()  # warm, as in a running daemon
+    # TLDExtract builds its suffix trie lazily on the first actual extraction,
+    # not in its constructor. Measure the intended warm daemon lookup.
+    assert server._manual_role_identity(target) == identity
     fast, fast_cpu = timed_lookup()
     with monkeypatch.context() as slow_patch:
         _per_call_extractor(slow_patch)

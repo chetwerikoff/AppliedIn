@@ -934,8 +934,8 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
 
     The shared reader can merge metadata from API, site chrome and browser
     sources. A source-verified JD is not field-level identity provenance.
-    Require one explicitly bound JobPosting object with both fields; if the
-    original page cannot establish that evidence, leave intake unresolved.
+    Require one bound JobPosting object with both fields; if the original
+    page cannot establish that evidence, leave intake unresolved.
     """
     from discovery.resolver import BROWSER_HEADERS
     from tools import jd
@@ -987,7 +987,10 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
                         and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
                              or witness["linkedin_id"] == source_identity["linkedin_id"]))
 
-        posting = jd._bound_job_posting(scripts, same_witness)
+        if source_identity["ats"] == "ashby":
+            posting = jd._ashby_page_posting(url, scripts, same_witness)
+        else:
+            posting = jd._bound_job_posting(scripts, same_witness)
         if posting is None:
             return "", ""
         return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))

@@ -841,6 +841,61 @@ def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _ashby_page_posting(url: str, scripts: list[str], same_witness) -> dict | None:
+    """Bind a sole identifier-bearing JobPosting on the exact native page.
+
+    The caller validates the native intake URL and observed same-posting
+    page context. URL-only evidence retains the existing explicit binder.
+    """
+    postings = []
+    for raw in scripts:
+        queue = [json.loads(raw)]
+        while queue:
+            item = queue.pop()
+            if isinstance(item, list):
+                queue.extend(item)
+            elif isinstance(item, dict):
+                kind = item.get("@type")
+                if "JobPosting" in (kind if isinstance(kind, list) else [kind]):
+                    postings.append(item)
+                queue.extend(item.values())
+
+    if not any("identifier" in posting for posting in postings):
+        return _bound_job_posting(scripts, same_witness)
+    # Do not let the explicit URL binder rescue ambiguous or contradictory
+    # identifier-bearing evidence.
+    if len(postings) != 1 or not _valid_reader_url(url):
+        return None
+    source = urlsplit(url)
+    parts = source.path.strip("/").split("/")
+    if (source.hostname != "jobs.ashbyhq.com" or len(parts) != 2
+            or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                                parts[1])):
+        return None
+    posting = postings[0]
+    identifier = posting.get("identifier")
+    value = identifier.get("value") if isinstance(identifier, dict) else None
+    if not isinstance(value, str) or value != parts[1]:
+        return None
+
+    page = posting.get("mainEntityOfPage")
+    witnesses = [posting.get("url")]
+    if isinstance(page, dict):
+        witnesses.extend([page.get("@id"), page.get("url")])
+    else:
+        witnesses.append(page)
+    for witness in witnesses:
+        if witness is None or witness == "":
+            continue
+        if not _valid_reader_url(witness) or not same_witness(witness):
+            return None
+    employer = posting.get("hiringOrganization")
+    if (not isinstance(employer, dict) or not isinstance(employer.get("name"), str)
+            or not all(_posting_identity_pair(employer["name"], posting.get("title")))):
+        return None
+    return posting
+
+
 def _workday_page_posting(url: str, scripts: list[str]) -> dict | None:
     """r02/A2: bind the sole JobPosting to the requested requisition, not its slug.
 
@@ -1149,6 +1204,9 @@ def _native_page_identity(url: str, proof: dict, html: str) -> None:
         host = (urlsplit(url).hostname or "").lower()
         if host == "jobs.ashbyhq.com":
             role_title, separator, company = page_title.partition(" @ ")
+            # The API can retain whitespace already collapsed by the HTML parser.
+            role_title = " ".join(role_title.split())
+            api_title = " ".join(api_title.split())
         elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
             company, separator, role_title = page_title.rpartition(" - ")
         else:

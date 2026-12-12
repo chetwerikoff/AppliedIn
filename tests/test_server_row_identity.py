@@ -1528,7 +1528,8 @@ def native_transport(env, monkeypatch):
                 failure=None, hidden=False, page_status=200, page_body=None,
                 wrong_effective=False, page_redirect=False,
                 page_posting_patch=None, extra_page_postings=(),
-                page_roundtrip=False):
+                page_roundtrip=False, og_title=None, url_less=False,
+                extra_page_scripts=(), foreign_page_url=None):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1598,15 +1599,20 @@ def native_transport(env, monkeypatch):
                 document_title = f"{employer} - {title}" if employer else title
             else:
                 document_title = "Application Form"
-        page = f"<html><head><title>{document_title}</title></head><body>{page}"
+        og = "" if og_title is None else f'<meta property="og:title" content="{og_title}">'
+        page = f"<html><head><title>{document_title}</title>{og}</head><body>{page}"
         if page_employer or page_title:
             posting = {"@type": "JobPosting", "url": page_url,
                        "hiringOrganization": {"name": page_employer},
                        "title": page_title}
             if ats == "workday":
                 posting["identifier"] = {"value": "R-123456"}
+            if url_less:
+                posting.pop("url")
             posting.update(page_posting_patch or {})
             structured = [posting, *extra_page_postings] if extra_page_postings else posting
+            page += '<script type="application/ld+json">' + json.dumps(structured) + "</script>"
+        for structured in extra_page_scripts:
             page += '<script type="application/ld+json">' + json.dumps(structured) + "</script>"
         if embedded_url:
             page += f'<script src="https://boards.greenhouse.io/embed/job_board/js?for={org}"></script>'
@@ -1618,7 +1624,7 @@ def native_transport(env, monkeypatch):
         redirected_endpoint = endpoint.replace(org, "other-synthetic-board")
         if ats == "workday":
             redirected_endpoint = endpoint.replace("/External/", "/OtherSite/")
-        foreign_page = url.replace("synthetic-tenant", "other-synthetic-tenant")
+        foreign_page = foreign_page_url or url.replace("synthetic-tenant", "other-synthetic-tenant")
 
         def respond(request):
             requested = str(request.url)
@@ -2479,6 +2485,208 @@ def test_workday_page_identifier_invalid_refuses_without_effects(
     if roundtrip:
         expected += [url.replace("synthetic-tenant", "other-synthetic-tenant"), url]
     assert requests == expected
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+# #463: reconstruct the two independent Ashby evidence paths using the
+# actual synthetic transport. Neither pair may borrow fields from the other.
+_ASHBY_URL = _NATIVE_CASES[3][0]
+_ASHBY_UUID = _ASHBY_URL.rsplit("/", 1)[1]
+_ASHBY_TITLE = "Director, Example Product"
+_ASHBY_COMPANY = "Example Corp, Inc."
+_ASHBY_FOREIGN_BOARD = _ASHBY_URL.replace("synthetic-board", "other-synthetic-board")
+_ASHBY_FOREIGN_HOST = _ASHBY_URL.replace("jobs.ashbyhq.com", "jobs.lever.co")
+_ASHBY_IDENTIFIER = {"value": _ASHBY_UUID}
+
+
+def _assert_ashby_refusal(env, before):
+    assert _apply(env, _ASHBY_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize(("raw_title", "page_role", "expected"), [
+    (_ASHBY_TITLE + " ", _ASHBY_TITLE, _ASHBY_TITLE),
+    ("Director,  Example\tProduct", _ASHBY_TITLE, _ASHBY_TITLE),
+    (_ASHBY_TITLE, _ASHBY_TITLE.lower(), _ASHBY_TITLE),
+    (_ASHBY_TITLE, "Director, Other Product", ""),
+])
+def test_ashby_native_title_whitespace(
+        env, native_transport, raw_title, page_role, expected):
+    requests, endpoint = native_transport(
+        _ASHBY_URL, "ashby", title=raw_title,
+        document_title=f"{page_role} @ {_ASHBY_COMPANY}", og_title=page_role)
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    proof = meta["native_record_identity"]
+    assert proof["title"] == raw_title
+    assert proof["source_url"] == _ASHBY_URL and proof["page_scripts"] == []
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": _ASHBY_URL}, meta)
+    pair = (_ASHBY_COMPANY, expected) if expected else ("", "")
+    assert proof["company"] == pair[0]
+    assert server._manual_intake_identity(_ASHBY_URL, meta) == pair
+    assert requests == [endpoint, _ASHBY_URL]
+    requests.clear()
+    if expected:
+        _assert_native_intake(env, _ASHBY_URL, "ashby", _apply(env, _ASHBY_URL).json(),
+                              company=_ASHBY_COMPANY, title=expected)
+    else:
+        _assert_ashby_refusal(env, {})
+    assert requests == [endpoint, _ASHBY_URL]
+
+
+@pytest.mark.parametrize("route", ["observed", "fresh", "combined", "explicit-url"])
+def test_ashby_exact_uuid_page_proof(env, native_transport, route):
+    combined = route == "combined"
+    explicit = route == "explicit-url"
+    requests, endpoint = native_transport(
+        _ASHBY_URL, "ashby", title=_ASHBY_TITLE + " ",
+        document_title=(f"{_ASHBY_TITLE} @ {_ASHBY_COMPANY}" if combined else _ASHBY_TITLE),
+        og_title=_ASHBY_TITLE, wrong_id=route == "fresh",
+        page_employer=_ASHBY_COMPANY, page_title=_ASHBY_TITLE + " ",
+        url_less=not explicit,
+        page_posting_patch={} if explicit else {"identifier": _ASHBY_IDENTIFIER})
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    proof = meta.get("native_record_identity", {})
+    pair = (_ASHBY_COMPANY, _ASHBY_TITLE)
+    if route == "fresh":
+        assert not proof
+        assert requests == [endpoint]
+        assert server._manual_posting_identity(_ASHBY_URL) == pair
+        assert requests == [endpoint, _ASHBY_URL]
+        requests.clear()
+        assert server._manual_intake_identity(_ASHBY_URL, meta) == pair
+        assert requests == [_ASHBY_URL]
+    else:
+        assert proof["company"] == (_ASHBY_COMPANY if combined else "")
+        assert proof["title"] == _ASHBY_TITLE + " "
+        scripts = proof["page_scripts"]
+        assert len(scripts) == 1
+        posting = json.loads(scripts[0])
+        if not explicit:
+            assert "url" not in posting and "mainEntityOfPage" not in posting
+        assert server._manual_posting_identity(_ASHBY_URL, scripts=scripts) == pair
+        assert server._manual_intake_identity(_ASHBY_URL, meta) == pair
+        assert requests == [endpoint, _ASHBY_URL]
+    requests.clear()
+    _assert_native_intake(env, _ASHBY_URL, "ashby", _apply(env, _ASHBY_URL).json(),
+                          company=_ASHBY_COMPANY, title=_ASHBY_TITLE)
+    assert requests == [endpoint, _ASHBY_URL]
+
+
+@pytest.mark.parametrize("patch", [
+    {},
+    {"identifier": None},
+    {"identifier": {"value": 123}},
+    {"identifier": [{"value": _ASHBY_UUID}]},
+    {"identifier": {"value": [_ASHBY_UUID]}},
+    {"identifier": {"value": " " + _ASHBY_UUID}},
+    {"identifier": {"value": _ASHBY_UUID[:-1]}},
+    {"identifier": {"value": _ASHBY_UUID[1:]}},
+    {"identifier": {"value": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}},
+    {"identifier": {"value": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}, "url": _ASHBY_URL},
+    {"identifier": _ASHBY_IDENTIFIER, "url": _ASHBY_FOREIGN_BOARD},
+    {"identifier": _ASHBY_IDENTIFIER, "url": _ASHBY_FOREIGN_HOST},
+    {"identifier": _ASHBY_IDENTIFIER, "mainEntityOfPage": _ASHBY_FOREIGN_BOARD},
+    {"identifier": _ASHBY_IDENTIFIER, "mainEntityOfPage": {"@id": _ASHBY_FOREIGN_HOST}},
+    {"identifier": _ASHBY_IDENTIFIER, "url": _ASHBY_URL,
+     "mainEntityOfPage": {"@id": _ASHBY_URL, "url": _ASHBY_FOREIGN_BOARD}},
+    {"identifier": _ASHBY_IDENTIFIER,
+     "mainEntityOfPage": {"@id": _ASHBY_FOREIGN_BOARD, "url": _ASHBY_URL}},
+    {"identifier": _ASHBY_IDENTIFIER, "hiringOrganization": {"name": "Ashby"}},
+    {"identifier": _ASHBY_IDENTIFIER, "hiringOrganization": {"name": ""}},
+    {"identifier": _ASHBY_IDENTIFIER, "title": "Application Form"},
+    {"identifier": _ASHBY_IDENTIFIER, "title": ""},
+])
+def test_ashby_invalid_page_identifier_refuses(env, native_transport, patch):
+    native_transport(
+        _ASHBY_URL, "ashby", document_title=_ASHBY_TITLE, title=_ASHBY_TITLE,
+        page_employer=_ASHBY_COMPANY, page_title=_ASHBY_TITLE,
+        url_less=True, page_posting_patch=patch)
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    assert meta["native_record_identity"]["company"] == ""
+    scripts = meta["native_record_identity"]["page_scripts"]
+    assert server._manual_posting_identity(_ASHBY_URL, scripts=scripts) == ("", "")
+    assert server._manual_posting_identity(_ASHBY_URL) == ("", "")
+    assert server._manual_intake_identity(_ASHBY_URL, meta) == ("", "")
+    _assert_ashby_refusal(env, {})
+
+
+@pytest.mark.parametrize("extra", [
+    {"@type": "JobPosting", "identifier": _ASHBY_IDENTIFIER},
+    {"@graph": [[{"nested": {"@type": ["Thing", "JobPosting"]}}]]},
+])
+def test_ashby_counts_all_structured_postings(env, native_transport, extra):
+    old = JobRecord(company=_ASHBY_COMPANY, title="Old Synthetic Role",
+                    job_id=server._manual_role_identity(_ASHBY_URL)["job_id"],
+                    jd_url=_ASHBY_URL, jd_text="old", ats="ashby")
+    assert env.tracking.put_new(old)
+    before = deepcopy(env.tracking.rows)
+    native_transport(
+        _ASHBY_URL, "ashby", document_title=_ASHBY_TITLE, title=_ASHBY_TITLE,
+        page_employer=_ASHBY_COMPANY, page_title=_ASHBY_TITLE,
+        url_less=True, page_posting_patch={"identifier": _ASHBY_IDENTIFIER},
+        extra_page_scripts=(extra,))
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    scripts = meta["native_record_identity"]["page_scripts"]
+    assert len(scripts) == 2
+    assert server._manual_posting_identity(_ASHBY_URL, scripts=scripts) == ("", "")
+    _assert_ashby_refusal(env, before)
+
+
+@pytest.mark.parametrize("foreign", [_ASHBY_FOREIGN_BOARD, _ASHBY_FOREIGN_HOST])
+def test_ashby_identifier_does_not_rescue_foreign_page_context(
+        env, native_transport, foreign):
+    native_transport(
+        _ASHBY_URL, "ashby", title=_ASHBY_TITLE, document_title=_ASHBY_TITLE,
+        page_employer=_ASHBY_COMPANY, page_title=_ASHBY_TITLE, url_less=True,
+        page_posting_patch={"identifier": _ASHBY_IDENTIFIER},
+        page_redirect=True, foreign_page_url=foreign)
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    assert "page_scripts" not in meta["native_record_identity"]
+    assert server._manual_posting_identity(_ASHBY_URL) == ("", "")
+    _assert_ashby_refusal(env, {})
+
+
+@pytest.mark.parametrize(("page_employer", "page_title", "patch", "succeeds"), [
+    ("Other Synthetic Co", _ASHBY_TITLE, {"url": _ASHBY_FOREIGN_BOARD}, True),
+    ("Other Synthetic Co", _ASHBY_TITLE, {}, False),
+    (_ASHBY_COMPANY, "Director, Other Product", {}, False),
+    ("Other Synthetic Co", "", {}, True),
+])
+def test_ashby_observed_uuid_pair_reconciliation(
+        env, native_transport, page_employer, page_title, patch, succeeds):
+    requests, endpoint = native_transport(
+        _ASHBY_URL, "ashby", title=_ASHBY_TITLE + " ",
+        document_title=f"{_ASHBY_TITLE} @ {_ASHBY_COMPANY}",
+        page_employer=page_employer, page_title=page_title, url_less=True,
+        page_posting_patch={"identifier": _ASHBY_IDENTIFIER, **patch})
+    meta = jd.fetch_jd_meta(_ASHBY_URL)
+    proof = meta["native_record_identity"]
+    assert proof["company"] == _ASHBY_COMPANY
+    expected = (_ASHBY_COMPANY, _ASHBY_TITLE) if succeeds else ("", "")
+    assert server._manual_intake_identity(_ASHBY_URL, meta) == expected
+    assert requests == [endpoint, _ASHBY_URL]
+    requests.clear()
+    if succeeds:
+        _assert_native_intake(env, _ASHBY_URL, "ashby", _apply(env, _ASHBY_URL).json(),
+                              company=_ASHBY_COMPANY, title=_ASHBY_TITLE)
+    else:
+        _assert_ashby_refusal(env, {})
+    assert requests == [endpoint, _ASHBY_URL]
+
+
+def test_ashby_uuid_does_not_override_verified_removal(env, native_transport):
+    native_transport(
+        _ASHBY_URL, "ashby", short=True, document_title=_ASHBY_TITLE,
+        page_employer=_ASHBY_COMPANY, page_title=_ASHBY_TITLE, url_less=True,
+        page_posting_patch={"identifier": _ASHBY_IDENTIFIER},
+        page_body="This job is no longer available.")
+    assert _apply(env, _ASHBY_URL).json() == {"ok": False, "error": "posting_removed"}
     assert not env.tracking.rows and not env.runs
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls
     assert not env.tracking.status_calls

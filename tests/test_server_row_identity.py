@@ -1719,6 +1719,70 @@ def test_native_record_identity_admits_without_page_jsonld(env, native_transport
     assert requests == ([endpoint, url] if ats in {"ashby", "lever"} else [endpoint])
 
 
+# #465: a Lever role can contain the same delimiter as the employer prefix.
+# URL-less JobPosting data must not independently establish either pair.
+_LEVER_TITLE = "Senior Role - Remote, EU & UK"
+_LEVER_COMPANY = "Example Corp"
+
+
+@pytest.mark.parametrize("url", [_NATIVE_CASES[4][0], _NATIVE_CASES[5][0]])
+@pytest.mark.parametrize("raw_title", [
+    _LEVER_TITLE,
+    "Senior  Role - Remote, EU & UK ",
+])
+def test_lever_native_full_role_suffix(env, native_transport, url, raw_title):
+    requests, endpoint = native_transport(
+        url, "lever", title=raw_title,
+        document_title=f"{_LEVER_COMPANY} - {_LEVER_TITLE}",
+        page_employer=_LEVER_COMPANY, page_title=_LEVER_TITLE, url_less=True)
+    meta = jd.fetch_jd_meta(url)
+    proof = meta["native_record_identity"]
+    assert proof["source_url"] == url and proof["title"] == raw_title
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": url}, meta)
+    assert len(proof["page_scripts"]) == 1
+    assert json.loads(proof["page_scripts"][0]) == {
+        "@type": "JobPosting", "hiringOrganization": {"name": _LEVER_COMPANY},
+        "title": _LEVER_TITLE,
+    }
+    assert server._manual_posting_identity(url, scripts=proof["page_scripts"]) == ("", "")
+    assert proof["company"] == _LEVER_COMPANY
+    assert server._manual_intake_identity(url, meta) == (_LEVER_COMPANY, _LEVER_TITLE)
+    assert requests == [endpoint, url]
+    requests.clear()
+    _assert_native_intake(env, url, "lever", _apply(env, url).json(),
+                          company=_LEVER_COMPANY, title=_LEVER_TITLE)
+    assert requests == [endpoint, url]
+
+
+@pytest.mark.parametrize("url", [_NATIVE_CASES[4][0], _NATIVE_CASES[5][0]])
+def test_lever_native_mismatched_role_suffix_refuses(env, native_transport, url):
+    requests, endpoint = native_transport(
+        url, "lever", title=_LEVER_TITLE,
+        document_title=f"{_LEVER_COMPANY} - Senior Role - Remote, APAC",
+        page_employer=_LEVER_COMPANY, page_title=_LEVER_TITLE, url_less=True)
+    meta = jd.fetch_jd_meta(url)
+    proof = meta["native_record_identity"]
+    assert proof["source_url"] == url and proof["title"] == _LEVER_TITLE
+    assert pg.valid(meta["text"], meta["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": url}, meta)
+    assert len(proof["page_scripts"]) == 1
+    assert json.loads(proof["page_scripts"][0]) == {
+        "@type": "JobPosting", "hiringOrganization": {"name": _LEVER_COMPANY},
+        "title": _LEVER_TITLE,
+    }
+    assert server._manual_posting_identity(url, scripts=proof["page_scripts"]) == ("", "")
+    assert proof["company"] == ""
+    assert server._manual_intake_identity(url, meta) == ("", "")
+    assert requests == [endpoint, url]
+    requests.clear()
+    assert _apply(env, url).json() == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+    assert requests == [endpoint, url]
+
+
 @pytest.mark.parametrize(("url", "ats"), _NATIVE_CASES)
 def test_native_page_identity_survives_missing_record_employer(env, native_transport, url, ats):
     requests, endpoint = native_transport(

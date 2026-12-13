@@ -1208,7 +1208,19 @@ def _native_page_identity(url: str, proof: dict, html: str) -> None:
             role_title = " ".join(role_title.split())
             api_title = " ".join(api_title.split())
         elif host in {"jobs.lever.co", "jobs.eu.lever.co"}:
-            company, separator, role_title = page_title.rpartition(" - ")
+            page_title = " ".join(page_title.split())
+            api_title = " ".join(api_title.split()).casefold()
+            if not api_title:
+                return
+            # The role may itself contain " - ". Match the entire suffix at
+            # an original-string boundary: casefold can change string lengths.
+            boundary = page_title.find(" - ")
+            while boundary != -1:
+                if page_title[boundary + 3:].casefold() == api_title:
+                    proof["company"] = _employer_name(page_title[:boundary])
+                    return
+                boundary = page_title.find(" - ", boundary + 1)
+            return
         else:
             return
         if separator and role_title.casefold() == api_title.casefold():

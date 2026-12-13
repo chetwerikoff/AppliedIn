@@ -1162,6 +1162,7 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
         hosted = record.get(url_field)
         if record_id is not None and str(record_id) != job_id:
             return {}
+        greenhouse_record = {}
         if hosted:
             if not isinstance(hosted, str) or not _valid_reader_url(hosted):
                 return {}
@@ -1170,9 +1171,25 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
             us_boards = {"boards.greenhouse.io", "job-boards.greenhouse.io"}
             same_host = (source.hostname == target.hostname
                          or {source.hostname, target.hostname} <= us_boards)
-            if (target.scheme != "https" or target.port not in (None, 443)
-                    or not same_host
-                    or source.path.rstrip("/") != target.path.rstrip("/")):
+            if target.scheme != "https" or target.port not in (None, 443):
+                return {}
+            greenhouse_hosts = us_boards | {"job-boards.eu.greenhouse.io"}
+            custom_greenhouse = (
+                source.hostname in greenhouse_hosts
+                and url_field == "absolute_url"
+                and target.hostname != "greenhouse.io"
+                and not target.hostname.endswith(".greenhouse.io"))
+            if custom_greenhouse:
+                # The exact boards detail response owns this custom URL. Unlike
+                # native URLs it cannot independently bind the requested ID.
+                if record_id is None or not re.fullmatch(r"[0-9]+", job_id):
+                    return {}
+                greenhouse_record = {
+                    "greenhouse_board": source.path.split("/")[1],
+                    "greenhouse_job_id": job_id,
+                    "greenhouse_custom_url": hosted,
+                }
+            elif not same_host or source.path.rstrip("/") != target.path.rstrip("/"):
                 return {}
             if any(key.lower() in {"gh_jid", "ashby_jid"} and value != job_id
                    for key, value in parse_qsl(target.query, keep_blank_values=True)):
@@ -1181,7 +1198,8 @@ def _native_record_identity(url: str, response, endpoint: str, record: dict,
             return {}
         if not isinstance(title, str):
             return {}
-        return {"source_url": url, "company": _employer_name(company), "title": title}
+        return {"source_url": url, "company": _employer_name(company), "title": title,
+                **greenhouse_record}
     except (ValueError, TypeError, AttributeError, RuntimeError):
         # Ineligible identity evidence must not change reader availability.
         return {}

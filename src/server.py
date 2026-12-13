@@ -840,7 +840,8 @@ def _manual_exact_feed_key(ats: str, job_id: str, url: str) -> bool:
     return False
 
 
-def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tuple[dict | None, bool]:
+def _manual_existing_role(tracking, identity: dict, source_url: str = "", *,
+                          greenhouse_record: dict | None = None) -> tuple[dict | None, bool]:
     """Find independently proved posting matches before choosing a storage key."""
     import hashlib
     from urllib.parse import urlsplit
@@ -852,6 +853,7 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
     direct = tracking.get(pk) if pk else None
     matches = {}
     exact_native_conflict = False
+    exact_greenhouse_conflict = False
     if identity["ats"] == "linkedin":
         # Preserve the existing single linked-row lookup; an explicit query
         # alias alone is not independent LinkedIn-to-ATS equivalence proof.
@@ -877,6 +879,21 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
                 continue
             stored_url, job_id, company = (row.get("jd_url"), row.get("job_id"),
                                            row.get("company"))
+            if (greenhouse_record and identity["ats"] == "greenhouse"
+                    and row.get("ats") == "greenhouse"
+                    and stored_url == greenhouse_record["greenhouse_custom_url"]):
+                # Find candidates by the exact API-owned source BEFORE checking
+                # the ID/key/pin. Contradictory rows must not disappear.
+                pin = row.get("greenhouse_board")
+                if (job_id != greenhouse_record["greenhouse_job_id"]
+                        or not isinstance(company, str) or not company
+                        or row.get("pk") != make_pk(company, job_id)
+                        or (pin not in (None, "")
+                            and pin != greenhouse_record["greenhouse_board"])):
+                    exact_greenhouse_conflict = True
+                else:
+                    matches[row["pk"]] = row
+                continue
             if (not isinstance(stored_url, str) or not stored_url
                     or not isinstance(job_id, str) or not job_id
                     or not isinstance(company, str) or not company
@@ -909,6 +926,10 @@ def _manual_existing_role(tracking, identity: dict, source_url: str = "") -> tup
                     exact_native_conflict = True
             if canonical or legacy or native or exact_native:
                 matches[row["pk"]] = row
+        # A contradictory record-owned custom source outranks a duplicate
+        # verdict even if another exact-source candidate is already applied.
+        if exact_greenhouse_conflict:
+            return None, True
         # Multiple storage keys for one proved posting are not uncertainty
         # about whether it was submitted. Never select an eligible twin.
         for row in matches.values():
@@ -2658,6 +2679,23 @@ def create_app() -> FastAPI:
         page_company, title = _manual_intake_identity(read_url, meta)
         if not page_company or not title:
             return {"ok": False, "error": "posting_identity_unresolved"}
+        if parsed_identity["ats"] == "greenhouse":
+            proof = meta.get("native_record_identity")
+            if (isinstance(proof, dict) and proof.get("source_url") == read_url
+                    and proof.get("greenhouse_custom_url")
+                    and proof.get("greenhouse_board") and proof.get("greenhouse_job_id")
+                    and _manual_identity_pair(proof.get("company"), proof.get("title"))
+                    == (page_company, title)):
+                matched, conflict = _manual_existing_role(
+                    stores.tracking, identity, url, greenhouse_record=proof)
+                if conflict:
+                    return {"ok": False, "error": "ambiguous_posting_identity"}
+                if matched and matched.get("status") in _APPLIED_STATUSES:
+                    return {"ok": False, "error": "duplicate_application"}
+                # Do not write a native reader witness onto an existing
+                # custom source or insert a second row for the same role.
+                if matched and (not row or matched["pk"] != row["pk"]):
+                    return {"ok": False, "error": "ambiguous_posting_identity"}
         if (row and not funded_tag
                 and page_company.casefold() != row["company"].casefold()):
             # New text cannot silently re-key or overwrite a protected identity.

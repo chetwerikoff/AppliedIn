@@ -1546,6 +1546,7 @@ def native_transport(env, monkeypatch):
             record = {"id": int(returned_id), "absolute_url": target,
                       "title": title, "company_name": board_name or employer,
                       "content": html}
+            record.update(job_patch or {})
             payload = record
         elif ats == "ashby":
             endpoint = f"https://api.ashbyhq.com/posting-api/job-board/{org}"
@@ -1717,6 +1718,140 @@ def test_native_record_identity_admits_without_page_jsonld(env, native_transport
     _assert_native_intake(env, url, ats, result)
     # Ashby needs its page title as employer evidence; other vendors do not.
     assert requests == ([endpoint, url] if ats in {"ashby", "lever"} else [endpoint])
+
+
+# #467: the same exact Greenhouse detail record owns its custom apply URL.
+_GREENHOUSE_NATIVE = "https://job-boards.greenhouse.io/examplecorp/jobs/1234567"
+_GREENHOUSE_CUSTOM = "https://careers.example.com/jobs/1234567"
+_GREENHOUSE_QUERY = "https://careers.example.com/apply?gh_jid=1234567"
+_GREENHOUSE_ENDPOINT = (
+    "https://boards-api.greenhouse.io/v1/boards/examplecorp/jobs/1234567?content=true"
+)
+
+
+def _greenhouse_no_effects(env, before):
+    assert env.tracking.rows == before and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+    assert not env.queue.remove_calls and not env.queue.drop_calls
+    assert env.queue.constructed == 0 and not env.seen_urls
+
+
+def test_greenhouse_custom_record_admits_native_intake(env, native_transport):
+    requests, endpoint = native_transport(
+        _GREENHOUSE_NATIVE, "greenhouse", employer="Example Corp",
+        job_patch={"absolute_url": _GREENHOUSE_CUSTOM})
+    meta = jd.fetch_jd_meta(_GREENHOUSE_NATIVE)
+    assert server._manual_intake_identity(_GREENHOUSE_NATIVE, meta) == (
+        "Example Corp", _NATIVE_TITLE)
+    assert meta["native_record_identity"]["greenhouse_custom_url"] == _GREENHOUSE_CUSTOM
+    assert meta["native_record_identity"]["greenhouse_board"] == "examplecorp"
+    assert meta["native_record_identity"]["greenhouse_job_id"] == "1234567"
+    result = _apply(env, _GREENHOUSE_NATIVE).json()
+    _assert_native_intake(env, _GREENHOUSE_NATIVE, "greenhouse", result,
+                          company="Example Corp")
+    assert requests == [endpoint, endpoint] and endpoint == _GREENHOUSE_ENDPOINT
+    assert env.tracking.guard_calls == [(result["pk"], True)]
+    assert not env.tracking.metadata_calls and not env.tracking.status_calls
+    assert env.queue.constructed == 0
+
+
+@pytest.mark.parametrize("patch", [
+    {"id": 1234568},
+    {"id": None},
+    {"absolute_url": "https://careers.example.com/apply?gh_jid=1234568"},
+    {"absolute_url": "https://boards.greenhouse.io/other-board/jobs/1234567"},
+    {"absolute_url": "https://job-boards.eu.greenhouse.io/examplecorp/jobs/1234567"},
+])
+def test_greenhouse_custom_record_requires_exact_binding(env, native_transport, patch):
+    requests, endpoint = native_transport(
+        _GREENHOUSE_NATIVE, "greenhouse", employer="Example Corp",
+        job_patch={"absolute_url": _GREENHOUSE_CUSTOM, **patch})
+    meta = jd.fetch_jd_meta(_GREENHOUSE_NATIVE)
+    assert not meta.get("native_record_identity")
+    assert server._manual_intake_identity(_GREENHOUSE_NATIVE, meta) == ("", "")
+    assert _apply(env, _GREENHOUSE_NATIVE).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    _greenhouse_no_effects(env, {})
+    assert endpoint == _GREENHOUSE_ENDPOINT and requests.count(endpoint) == 2
+
+
+def _greenhouse_applied_row(env, custom_url, pin, job_id="1234567"):
+    old = JobRecord(company="Example Corp", title="Old Synthetic Role",
+                    job_id=job_id, jd_url=custom_url, jd_text=JD_TEXT,
+                    ats="greenhouse")
+    assert env.tracking.put_new(old)
+    row = env.tracking.rows[old.pk]
+    row.update(status="applied", confirmation_id="synthetic")
+    if pin is None:
+        row.pop("greenhouse_board", None)
+    else:
+        row["greenhouse_board"] = pin
+    return old.pk
+
+
+@pytest.mark.parametrize("custom_url", [_GREENHOUSE_CUSTOM, _GREENHOUSE_QUERY])
+@pytest.mark.parametrize("pin", ["examplecorp", "", None])
+def test_greenhouse_custom_record_matches_applied_feed(
+        env, native_transport, custom_url, pin):
+    _greenhouse_applied_row(env, custom_url, pin)
+    before = deepcopy(env.tracking.rows)
+    requests, endpoint = native_transport(
+        _GREENHOUSE_NATIVE, "greenhouse", employer="Example Corp",
+        job_patch={"absolute_url": custom_url})
+    assert _apply(env, _GREENHOUSE_NATIVE).json() == {
+        "ok": False, "error": "duplicate_application"}
+    _greenhouse_no_effects(env, before)
+    assert requests == [endpoint] and endpoint == _GREENHOUSE_ENDPOINT
+
+
+@pytest.mark.parametrize("custom_url", [_GREENHOUSE_CUSTOM, _GREENHOUSE_QUERY])
+@pytest.mark.parametrize("conflict", ["pin", "job_id", "key", "contradictory_twin"])
+def test_greenhouse_custom_record_conflicts_fail_closed(
+        env, native_transport, custom_url, conflict):
+    pk = _greenhouse_applied_row(
+        env, custom_url, "other-board" if conflict == "pin" else "examplecorp",
+        job_id="1234568" if conflict == "job_id" else "1234567")
+    if conflict == "key":
+        env.tracking.rows[pk]["pk"] = make_pk("Other Synthetic Corp", "1234567")
+    elif conflict == "contradictory_twin":
+        # An applied exact match must not hide a contradictory exact-source row.
+        other = JobRecord(company="Other Synthetic Corp", title="Synthetic Twin",
+                          job_id="1234567", jd_url=custom_url, jd_text=JD_TEXT,
+                          ats="greenhouse", greenhouse_board="other-board")
+        assert env.tracking.put_new(other)
+    before = deepcopy(env.tracking.rows)
+    requests, endpoint = native_transport(
+        _GREENHOUSE_NATIVE, "greenhouse", employer="Example Corp",
+        job_patch={"absolute_url": custom_url})
+    assert _apply(env, _GREENHOUSE_NATIVE).json() == {
+        "ok": False, "error": "ambiguous_posting_identity"}
+    _greenhouse_no_effects(env, before)
+    assert requests == [endpoint]
+
+
+def test_greenhouse_custom_record_does_not_match_unrelated_same_id(env, native_transport):
+    old_pk = _greenhouse_applied_row(
+        env, "https://careers.other-example.com/jobs/1234567", "other-board")
+    before = deepcopy(env.tracking.rows)
+    requests, endpoint = native_transport(
+        _GREENHOUSE_NATIVE, "greenhouse", employer="Example Corp",
+        job_patch={"absolute_url": _GREENHOUSE_CUSTOM})
+    result = _apply(env, _GREENHOUSE_NATIVE).json()
+    assert result["ok"] and result["company"] == "Example Corp"
+    assert result["title"] == _NATIVE_TITLE and result["pk"] != old_pk
+    assert set(env.tracking.rows) == {old_pk, result["pk"]}
+    assert env.tracking.rows[old_pk] == before[old_pk]
+    row = env.tracking.rows[result["pk"]]
+    assert row["jd_url"] == _GREENHOUSE_NATIVE and row["ats"] == "greenhouse"
+    assert row["job_id"] == server._manual_role_identity(_GREENHOUSE_NATIVE)["job_id"]
+    assert row["posting_guard"]["source_verified"] is True
+    assert env.runs == [result["pk"]]
+    assert env.tracking.guard_calls == [(result["pk"], True)]
+    assert not env.tracking.metadata_calls and not env.tracking.status_calls
+    assert env.queue.constructed == 0
+    assert not env.queue.remove_calls and not env.queue.drop_calls
+    assert requests == [endpoint]
 
 
 # #465: a Lever role can contain the same delimiter as the employer prefix.

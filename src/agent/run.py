@@ -21,6 +21,7 @@ from typing import Any
 from google.adk.runners import Runner
 from google.genai import types
 
+from core import throttle
 from core.config import get_settings
 from core.logging import get_logger
 from core.models import Status
@@ -254,7 +255,7 @@ def _reader_witness(row: dict) -> dict:
 
 
 def _reader_eligible(row: dict, *, now: datetime | None = None,
-                     automatic: bool = True) -> bool:
+                     automatic: bool = True, check_quota: bool = True) -> bool:
     """Persisted FOUND admission; used independently at every entrypoint."""
     if row.get("status") != "found":
         return False
@@ -266,6 +267,8 @@ def _reader_eligible(row: dict, *, now: datetime | None = None,
                 and persisted_named_posting_read_failure(row.get("jd_read_error"))):
             return False
         if _scorer_retry_pending(row, now):
+            return False
+        if automatic and check_quota and throttle.quota_error() is not None:
             return False
         deadline = row.get("jd_read_retry_at")
         if not deadline:
@@ -504,6 +507,15 @@ def _retry_session_error(pk: str, stores: Any, admitted: dict,
             "detail": detail, "attention_persisted": True}
 
 
+def _quota_refusal(pk: str, quota: throttle.QuotaUnavailable, *,
+                   manual: bool = False, reopen: bool = False) -> dict:
+    action = (" Reopen and re-tailor after the reset." if reopen else
+              " Retry manually after the reset." if manual else "")
+    return {"result": "refused" if manual or reopen else "deferred", "pk": pk,
+            "reason": quota.kind, "limited_until": quota.limited_until,
+            "detail": str(quota) + "." + action}
+
+
 def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
     """Conditionally admit a FOUND row, then settle only this reader generation."""
     stores = stores or make_stores()
@@ -513,7 +525,7 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
         return _reader_storage_error(pk, stores, None, exc)
     if row is None:
         return {"result": "missing", "pk": pk}
-    if not _reader_eligible(row):
+    if not _reader_eligible(row, check_quota=False):
         return {"result": "already_done", "pk": pk, "status": row.get("status"),
                 "reason": "jd_read_not_eligible"}
     # Keep the existing uncertain-submission response contract. A hold is
@@ -527,6 +539,8 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
         return _reader_storage_error(pk, stores, row, exc)
     if check:
         return check
+    if (quota := throttle.quota_error()) is not None:
+        return _quota_refusal(pk, quota)
     prepare_only = bool(prepare_only or row.get("jd_read_prepare_only")
                         or row.get("discovery_source") == "career_ops")
     claim = _claim(pk, stores)
@@ -542,6 +556,8 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
             check = _reader_check(pk, row, stores)
             if check:
                 return check
+            if (quota := throttle.quota_error()) is not None:
+                return _quota_refusal(pk, quota)
             committed, admitted = _reader_patch(
                 pk, row, stores, {"status": Status.TAILORING})
         except Exception as exc:
@@ -1877,6 +1893,8 @@ def retailor(pk: str, note: str | None = None, stores: Any = None) -> dict:
         check = _reader_check(pk, row, stores)
         if check:
             return check
+        if (quota := throttle.quota_error()) is not None:
+            return _quota_refusal(pk, quota, manual=True)
         if pending:
             if not queue.remove(pk):
                 return {"result": "refused", "pk": pk, "reason": "pending_withdrawal_lost"}
@@ -1934,6 +1952,16 @@ async def _retailor_preparation(pk: str, row: dict, stores: Any) -> dict:
         return {"result": "ok", "pk": pk,
                 "resume_key": invocation["row"]["resume_s3_key"],
                 "note": invocation["row"].get("tailor_note", "")}
+    except throttle.QuotaUnavailable as quota:
+        refusal = _quota_refusal(pk, quota, manual=True)
+        problem = _pdf_patch(pk, stores, {
+            "status": Status.ERROR, "fail_kind": quota.kind,
+            "error": refusal["detail"], "fail_reason": refusal["detail"],
+            "match_score": None, "resume_s3_key": "", "resume_tex_key": "",
+            "resume_seed": "", "gate_reason": "", "gate_pending": {},
+            "gate_call_id": "", "gate_source": "", "apply_requested_at": "",
+        })
+        return problem or refusal
     except Exception:
         log.exception("re-tailor preparation failed")
         detail = "Re-tailoring did not complete. Retry preparation; prior artifacts are retained."
@@ -2131,6 +2159,9 @@ def resume_job(pk: str, answer: str, stores: Any = None, *,
                 'detail': 'This owner question is no longer the pending one; '
                           'refresh and answer the current question.'}
     approval = form_label is None and question.startswith("Ready to apply")
+    if (form_label is None and not approval and row.get("gate_source") != "applier"
+            and call_id != "direct" and (quota := throttle.quota_error()) is not None):
+        return _run(_resume_gate_quota_refusal(pk, row, stores, quota))
     if (form_label is not None
             or (question and not approval
                 and answer.strip().lower() not in ("", "approved"))):
@@ -2739,6 +2770,33 @@ def _resume_pdf_path(row: dict) -> str:
     return str(p.resolve()) if p.exists() else ""
 
 
+def _same_model_gate(expected: dict, current: dict) -> bool:
+    return all(expected.get(k) == current.get(k) for k in (
+        "gate_call_id", "gate_source", "gate_pending", "gate_generation", "gate_reason"))
+
+
+async def _resume_gate_quota_refusal(pk: str, row: dict, stores: Any,
+                                    quota: throttle.QuotaUnavailable) -> dict:
+    check = _reader_check(pk, row, stores)
+    if check:
+        return check
+    current = stores.tracking.get_current(pk)
+    if not current or not _same_model_gate(row, current):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    if _historical_relative(current):
+        return _relative_attention(pk, stores)
+    session = await _session_service().get_session(app_name=_APP, user_id=_USER, session_id=pk)
+    if session is None or _stale_posting(session, current, current.get("jd_text") or ""):
+        return {"result": "gated", "pk": pk, "reason": "posting_guard_review_required",
+                "detail": "Posting changed; reopen and re-tailor with the current JD."}
+    check = _reader_check(pk, row, stores)
+    if check:
+        return check
+    if not _same_model_gate(row, stores.tracking.get_current(pk) or {}):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    return _quota_refusal(pk, quota, manual=True)
+
+
 async def _resume_job_async(pk: str, answer: str, call_id: str, stores: Any) -> dict:
     sessions = _session_service()
     current = stores.tracking.get_current(pk)
@@ -2750,12 +2808,25 @@ async def _resume_job_async(pk: str, answer: str, call_id: str, stores: Any) -> 
     if session is None or _stale_posting(session, current, current.get("jd_text") or ""):
         return {"result": "gated", "pk": pk, "reason": "posting_guard_review_required",
                 "detail": "Posting changed; reopen and re-tailor with the current JD."}
+    if (quota := throttle.quota_error()) is not None:
+        return _resume_gate_quota_result(pk, current, call_id, stores, quota)
     runner = Runner(agent=root_agent, app_name=_APP, session_service=sessions)
     # Answer the pending long-running ask_human call.
     resp = types.Content(role="user", parts=[types.Part(
         function_response=types.FunctionResponse(
             id=call_id, name="ask_human", response={"answer": answer}))])
-    return await _drive_async(runner, pk, resp, stores)
+    return await _drive_async(runner, pk, resp, stores, gate_observed=current)
+
+
+def _resume_gate_quota_result(pk: str, current: dict, call_id: str, stores: Any,
+                              quota: throttle.QuotaUnavailable) -> dict:
+    check = _reader_check(pk, current, stores)
+    if check:
+        return check
+    if (current.get("gate_call_id") != call_id
+            or not _same_model_gate(current, stores.tracking.get_current(pk) or {})):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    return _quota_refusal(pk, quota, manual=True)
 
 
 def _active_apply_lease(pk: str, stores: Any) -> bool | None:
@@ -2985,6 +3056,8 @@ def _retry_job(pk: str, stores: Any = None, *,
                 pending = _pending_apply_item(pk, stores)
                 if pending is not False:
                     return _pending_refusal(pk, pending)
+            if (quota := throttle.quota_error()) is not None:
+                return _quota_refusal(pk, quota, manual=True)
             changes = {
                 "status": Status.TAILORING, "fail_reason": "",
                 "fail_kind": "", "skip_reason": "", "gate_pending": None,
@@ -3355,9 +3428,12 @@ def _pdf_patch(pk: str, stores: Any, changes: dict) -> dict | None:
 
 async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
                        prepare_only: bool = False, no_enqueue: bool = False,
-                       observed: dict | None = None) -> dict:
+                       observed: dict | None = None, gate_observed: dict | None = None) -> dict:
     from .graph import _PDF_INVOCATION
-    row = observed if observed is not None else stores.tracking.get(pk) or {}
+    row = (observed if observed is not None else gate_observed
+           if gate_observed is not None else stores.tracking.get(pk) or {})
+    if gate_observed is not None and (quota := throttle.quota_error()) is not None:
+        return _resume_gate_quota_result(pk, row, row.get("gate_call_id"), stores, quota)
     if observed is not None:
         check = _reader_check(pk, row, stores)
         if check or row.get("status") != "tailoring":
@@ -3372,13 +3448,16 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
         from .graph import ScorerInvalidOutput, ScorerModelError
 
         current = _PDF_INVOCATION.get()["row"]
-        if observed is not None and isinstance(exc, ScorerModelError):
+        if observed is not None and isinstance(exc, (ScorerModelError, throttle.QuotaUnavailable)):
             from core.events import emit
 
             check = _reader_check(pk, current, stores)
             if check:
                 return check
-            retry_at = _utc_now() + _SCORER_RETRY_DELAY
+            quota = exc if isinstance(exc, throttle.QuotaUnavailable) else None
+            active = throttle.quota_error() if quota is not None else None
+            retry_at = (max(quota.deadline, active.deadline) if active else quota.deadline
+                        ) if quota is not None else _utc_now() + _SCORER_RETRY_DELAY
             # A critic may fail after the tool has saved a draft. Neither the
             # partially prepared PDF nor its score is current approval evidence.
             committed, _ = _reader_patch(pk, current, stores, {
@@ -3391,9 +3470,29 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
             if not committed:
                 return {"result": "conflict", "pk": pk, "reason": "jd_reader_state_changed"}
             detail = "Preparation model unavailable; retry deferred until " + retry_at.isoformat()
+            if quota is not None:
+                detail = quota.kind + ": " + detail
             emit("response", pk=pk, detail=detail, url=current.get("jd_url"))
-            return {"result": "deferred", "pk": pk, "reason": "scorer_model_error",
+            return {"result": "deferred", "pk": pk,
+                    "reason": quota.kind if quota is not None else "scorer_model_error",
                     "detail": detail}
+        if gate_observed is not None and isinstance(exc, throttle.QuotaUnavailable):
+            # The session may already have consumed the answer. Never replay it
+            # or resurrect old gate authority; settle only this invocation.
+            check = _reader_check(pk, current, stores)
+            if check:
+                return check
+            if not _same_model_gate(current, stores.tracking.get_current(pk) or {}):
+                return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+            refusal = _quota_refusal(pk, exc, reopen=True)
+            problem = _pdf_patch(pk, stores, {
+                "status": Status.ERROR, "fail_kind": exc.kind,
+                "error": refusal["detail"], "fail_reason": refusal["detail"],
+                "match_score": None, "resume_s3_key": "", "resume_tex_key": "",
+                "resume_seed": "", "gate_reason": "", "gate_pending": {},
+                "gate_call_id": "", "gate_source": "", "apply_requested_at": "",
+            })
+            return problem or refusal
         if (observed is not None and not isinstance(exc, ScorerInvalidOutput)
                 and current.get("status") == "tailoring"):
             # Tool/PDF commits advance the witness. Use this invocation's latest

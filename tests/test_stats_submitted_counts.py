@@ -391,3 +391,25 @@ def test_stats_worker_health_without_apply(stats_client, monkeypatch, workers, s
     response = client.get("/stats")
     assert response.status_code == 200
     assert response.json()["workers_down"] == expected
+
+
+def test_stats_reports_provider_quota_and_expiry(stats_client, monkeypatch):
+    from core import throttle
+
+    client, _ = stats_client
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: 100.0))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    monkeypatch.setattr(server, "_throttle_state", throttle.state)
+    outcome = throttle.note_quota({"error": {
+        "type": "usage_limit_reached", "resets_in": 7200}})
+    active = client.get("/stats").json()["throttle"]
+    assert active["kind"] == "usage_limit_reached"
+    assert active["limited_until"] == outcome.limited_until
+    assert active["seconds_left"] == 7200 and active["cooling_down"]
+    now[0] += 7200
+    expired = client.get("/stats").json()["throttle"]
+    assert expired["kind"] is None and expired["limited_until"] is None
+    assert not expired["cooling_down"] and expired["seconds_left"] == 0

@@ -895,3 +895,296 @@ def test_local_scorer_fault_is_not_model_deferral(harness, monkeypatch):
         _run(harness)
     assert harness.stores.tracking.row["status"] == "error"
     assert not harness.stores.tracking.row.get("scorer_retry_at")
+
+
+def test_quota_defers_to_provider_reset_and_blocks_new_admission(harness, monkeypatch):
+    from core import throttle
+
+    h = harness
+    clock = [NOW]
+    monkeypatch.setattr(R, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: clock[0].timestamp(), monotonic=lambda: 100.0))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    original = _OfflineModel._provider_responses
+
+    async def provider(self, llm_request, stream=False):
+        if not self.requests:
+            outcome = throttle.note_quota({"error": {
+                "type": "usage_limit_reached", "resets_in": 7200}})
+            self.scripted = [outcome]
+        async for response in original(self, llm_request, stream):
+            yield response
+
+    monkeypatch.setattr(_OfflineModel, "_provider_responses", provider)
+    released = []
+    monkeypatch.setattr(R, "_release", lambda *a: released.append(True))
+    h.stores.tracking.row.update(attempts=0, jd_read_attempts=0)
+    result = _run(h)
+    row = h.stores.tracking.row
+    reset = NOW + timedelta(hours=2)
+    assert result["result"] == "deferred" and result["reason"] == "usage_limit_reached"
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
+    assert row["status"] == "found" and row["match_score"] is None
+    assert row["attempts"] == row["jd_read_attempts"] == 0
+    assert not row.get("resume_s3_key") and not h.saved and not h.next.observed
+    assert released == [True]
+    for when in (NOW + timedelta(minutes=31), reset - timedelta(seconds=1)):
+        clock[0] = when
+        assert not R._reader_eligible(row)
+        assert not R._reader_eligible({"pk": "example-co#new", "status": "found"})
+        assert _run(h)["result"] == "already_done"
+        assert len(h.fake.requests) == 1
+    clock[0] = reset
+    assert R._reader_eligible(row)
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    _run(h)
+    assert len(h.fake.requests) == 2 and h.next.observed == [8]
+
+
+def test_tailor_quota_uses_latest_preparation_witness(harness):
+    from core import throttle
+    from google.adk.agents import LlmAgent
+    from unittest.mock import patch
+
+    h = harness
+    reset = NOW + timedelta(hours=2)
+    graph = G.review_agent if h.prep else G.root_agent
+    model = _OfflineModel(model="offline-tailor",
+                          scripted=[throttle.QuotaUnavailable(reset.timestamp())])
+    stage = LlmAgent(name="tailor", model=model, instruction="Synthetic tailoring.")
+    stage.parent_agent = graph
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    with patch.object(graph, "sub_agents", [graph.sub_agents[0], stage]):
+        result = _run(h)
+    assert result["reason"] == "usage_limit_reached"
+    row = h.stores.tracking.row
+    assert row["status"] == "found" and row["match_score"] is None
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
+    assert not row.get("resume_s3_key") and not h.saved
+
+
+@pytest.fixture
+def active_quota(monkeypatch):
+    from core import throttle
+
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: NOW.timestamp(), monotonic=lambda: 100.0))
+    return throttle.note_quota({"error": {
+        "type": "usage_limit_reached", "resets_in": 7200}})
+
+
+def test_active_quota_retailor_keeps_pending_note_and_authority(harness, active_quota, monkeypatch):
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="tailored", tailor_note="Original note", apply_requested_at="synthetic",
+               gate_reason="approval")
+    original = deepcopy(row)
+    released = []
+    h.stores.queue = SimpleNamespace(
+        claim_human_outcome=lambda _: True,
+        release_human_outcome=lambda _: released.append("company"),
+        in_flight=lambda: set(), has_pending=lambda _: True,
+        remove=lambda _: pytest.fail("pending work withdrawn during known quota"))
+    monkeypatch.setattr(R, "_release", lambda *a: released.append("preparation"))
+    result = R.retailor(h.pk, "New note", h.stores)
+    assert result["result"] == "refused" and result["reason"] == active_quota.kind
+    assert result["limited_until"] == active_quota.limited_until
+    assert h.stores.tracking.row == original
+    assert released == ["company", "preparation"]
+
+
+def test_inflight_retailor_quota_is_manual_error_not_found(harness, monkeypatch):
+    from core import throttle
+
+    h = harness
+    h.stores.tracking.row.update(status="tailored", tailor_note="Original note")
+    pending = [h.pk]
+    h.stores.queue = SimpleNamespace(
+        claim_human_outcome=lambda _: True, release_human_outcome=lambda _: None,
+        in_flight=lambda: set(), has_pending=lambda pk: pk in pending,
+        remove=lambda pk: not pending.remove(pk))
+    reset = NOW + timedelta(hours=2)
+
+    async def fail(*args):
+        assert R._pdf_patch(h.pk, h.stores, {"resume_s3_key": "resumes/partial.pdf"}) is None
+        raise throttle.QuotaUnavailable(reset.timestamp())
+
+    monkeypatch.setattr(R, "_tailor_only", fail)
+    result = R.retailor(h.pk, "New note", h.stores)
+    row = h.stores.tracking.row
+    assert result["reason"] == "usage_limit_reached"
+    assert row["status"] == "error" and row["tailor_note"] == "New note"
+    assert not row.get("resume_s3_key") and row["match_score"] is None
+    assert not pending and not R._reader_eligible(row)
+
+
+def test_active_quota_model_gate_does_not_bank_or_continue(harness, active_quota, monkeypatch):
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="needs_human", gate_source="tailor", gate_call_id="synthetic-call",
+               gate_reason="unknown_field", gate_pending={"question": "Synthetic question?"})
+    # The gate belongs to the current posting/session, not a stale one.
+    session = SimpleNamespace(state={"jd_text": row["jd_text"],
+        "posting_guard_generation": row["posting_guard"].get("generation", "")})
+    monkeypatch.setattr(R, "_session_service", lambda: SimpleNamespace(
+        get_session=AsyncMock(return_value=session)))
+    h.stores.answer_bank = SimpleNamespace(put=lambda *a, **k: pytest.fail("answer banked"))
+    monkeypatch.setattr(R, "_resume_job_async", AsyncMock(side_effect=AssertionError("continued")))
+    original = deepcopy(row)
+    result = R.resume_job(h.pk, "Synthetic answer", h.stores)
+    assert result["result"] == "refused" and result["reason"] == active_quota.kind
+    assert result["limited_until"] == active_quota.limited_until
+    assert h.stores.tracking.row == original
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_inflight_gate_quota_fails_closed_under_current_witness(harness, monkeypatch, conflict):
+    from core import throttle
+
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="needs_human", gate_source="tailor", gate_call_id="synthetic-call",
+               gate_reason="unknown_field", gate_pending={"question": "Synthetic question?"})
+    observed = deepcopy(row)
+    deadline = NOW + timedelta(hours=2)
+
+    async def fail(*args, **kwargs):
+        if conflict:
+            row.update(status="skipped", jd_read_revision=99)
+        raise throttle.QuotaUnavailable(deadline.timestamp())
+
+    monkeypatch.setattr(R, "_drive_preparation", fail)
+    result = R._run(R._drive_async(None, h.pk, None, h.stores, gate_observed=observed))
+    if conflict:
+        assert result["result"] == "conflict" and row["status"] == "skipped"
+    else:
+        assert result["reason"] == "usage_limit_reached" and "Reopen" in result["detail"]
+        assert row["status"] == "error" and not row["gate_call_id"]
+        assert not row["resume_s3_key"] and row["match_score"] is None
+
+
+def test_production_adapter_quota_defers_guarded_row_until_reset(harness, monkeypatch, tmp_path):
+    """Join the real ADK preparation model, pinned Responses adapter and row CAS.
+
+    Only the external HTTP transport/auth and the harness's downstream synthetic
+    stage are replaced. A successful provider response after expiry must pass
+    the real scorer schema before that stage can execute.
+    """
+    import json
+
+    import httpx
+    import litellm
+    from litellm.llms.chatgpt.authenticator import Authenticator
+    from litellm.llms.custom_httpx import llm_http_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+
+    from core import throttle
+    from core.chatgpt_stream import install
+
+    h = harness
+    clock = [NOW]
+    reset = NOW + timedelta(hours=2)
+    dispatches = []
+    model = "chatgpt/gpt-5.4"
+    api_base = "https://example.invalid/backend-api/codex"
+    monkeypatch.setattr(R, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: clock[0].timestamp(),
+        monotonic=lambda: 100.0 + (clock[0] - NOW).total_seconds(),
+        sleep=lambda seconds: pytest.fail("unexpected throttle sleep")))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    install()
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 4)
+    throttle.install()
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_access_token", lambda self: "synthetic-token")
+    monkeypatch.setattr(Authenticator, "get_account_id", lambda self: "synthetic-account")
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda self: api_base)
+
+    def response(request):
+        assert request.url.host == "example.invalid"
+        assert request.url.path == "/backend-api/codex/responses"
+        dispatches.append(clock[0])
+        if clock[0] < reset:
+            assert dispatches == [NOW], "provider retried inside active quota episode"
+            return httpx.Response(429, request=request, headers={"Retry-After": "7200"},
+                                  json={"error": {"type": "usage_limit_reached",
+                                                  "resets_in": 7200,
+                                                  "message": "synthetic private sentinel"}})
+        # Standard Responses SSE: a text delta followed by the completed
+        # response. Exercise the pinned stream collector, not a final mock.
+        score = json.dumps({"score": 8, "reasoning": "fit"})
+        part = {"type": "output_text", "text": score, "annotations": []}
+        item = {"id": "msg_synthetic", "type": "message", "role": "assistant",
+                "status": "completed", "content": [part]}
+        completed = {"id": "resp_synthetic", "object": "response", "model": "gpt-5.4",
+                     "created_at": int(clock[0].timestamp()), "status": "completed",
+                     "output": [item], "error": None, "incomplete_details": None,
+                     "usage": {"input_tokens": 10, "output_tokens": 10,
+                               "total_tokens": 20,
+                               "input_tokens_details": {"cached_tokens": 0},
+                               "output_tokens_details": {"reasoning_tokens": 0}}}
+        events = [
+            {"type": "response.output_text.delta", "item_id": item["id"],
+             "output_index": 0, "content_index": 0, "delta": score},
+            {"type": "response.completed", "response": completed},
+        ]
+        data = "".join("data: " + json.dumps(event) + "\r\n\r\n" for event in events)
+        return httpx.Response(200, request=request,
+                              headers={"Content-Type": "text/event-stream"},
+                              content=data.encode())
+
+    sync_client = httpx.Client(transport=httpx.MockTransport(response))
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(response))
+    sync_handler = HTTPHandler(client=sync_client)
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client",
+                        lambda self, *args, **kwargs: async_client)
+    async_handler = AsyncHTTPHandler()
+    monkeypatch.setattr(llm_http_handler, "_get_httpx_client",
+                        lambda *args, **kwargs: sync_handler)
+    monkeypatch.setattr(llm_http_handler, "get_async_httpx_client",
+                        lambda *args, **kwargs: async_handler)
+    graph = G.review_agent if h.prep else G.root_agent
+    monkeypatch.setattr(graph.sub_agents[0], "model", G._PreparationModel(model=model))
+    released = []
+    monkeypatch.setattr(R, "_release", lambda *args: released.append(args[0]))
+    monkeypatch.setattr(R, "_enqueue_apply",
+                        lambda *args, **kwargs: pytest.fail("application enqueued"))
+    try:
+        h.stores.tracking.row.update(attempts=0, jd_read_attempts=0)
+        result = _run(h)
+        row = h.stores.tracking.row
+        assert result["result"] == "deferred" and result["reason"] == "usage_limit_reached"
+        assert row["status"] == "found" and row["match_score"] is None
+        assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
+        assert row["attempts"] == row["jd_read_attempts"] == 0
+        assert not row.get("resume_s3_key") and not h.saved and not h.next.observed
+        assert released == [h.pk] and dispatches == [NOW]
+        for when in (NOW + timedelta(minutes=31), reset - timedelta(seconds=1)):
+            clock[0] = when
+            assert _run(h)["result"] == "already_done"
+            # A different, never-deferred row is also refused before dispatch.
+            other = {**row, "pk": "example-co#synthetic-2", "scorer_retry_at": None}
+            original = deepcopy(other)
+            h.stores.tracking.row = other
+            try:
+                blocked = R.run_job(other["pk"], h.stores, prepare_only=h.prep)
+                assert blocked["reason"] == "usage_limit_reached"
+                assert h.stores.tracking.row == original
+            finally:
+                h.stores.tracking.row = row
+            assert dispatches == [NOW]
+        clock[0] = reset
+        assert R._reader_eligible(row)
+        _run(h)
+        assert dispatches == [NOW, reset] and h.next.observed == [8]
+        assert h.stores.tracking.row["match_score"] == 8
+        assert released == [h.pk, h.pk]
+    finally:
+        sync_client.close()
+        R._run(async_client.aclose())

@@ -394,6 +394,7 @@ from contextlib import aclosing
 from contextvars import ContextVar
 
 from core import steering as _steering
+from core.throttle import QuotaUnavailable
 
 
 class ScorerInvalidOutput(Exception):
@@ -419,7 +420,7 @@ class _PreparationModel(LiteLlm):
                     if response.error_code:
                         raise ScorerModelError("Preparation model reported an error.")
                     yield response
-        except ScorerModelError:
+        except (ScorerModelError, QuotaUnavailable):
             raise
         except Exception as exc:
             raise ScorerModelError("Preparation model invocation failed.") from exc

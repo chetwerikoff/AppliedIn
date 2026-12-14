@@ -4,6 +4,7 @@ from __future__ import annotations
 import fakeredis
 import pytest
 
+from core.apply_queue import ApplyQueue
 from core.models import JobRecord, Status
 from core.storage.local import RedisTracking
 from core.storage.tracking import TrackingStore
@@ -372,3 +373,75 @@ def test_reader_release_checks_witness_at_actual_backend_commit(tracking, monkey
         reader_recovery_display={})
     assert fired == [True]
     assert tracking.get_current(pk) == {**before, "jd_read_revision": 9}
+
+
+@pytest.mark.parametrize("queue_state", ["pending", "leased", "company_only", "empty"])
+def test_reader_release_redis_rechecks_apply_queue(tracking, queue_state):
+    if not hasattr(tracking, "r"):
+        pytest.skip("Apply queue is a Redis contract")
+    pk, before = _exhausted_row(tracking)
+    queue = ApplyQueue(tracking.r)
+    if queue_state in ("pending", "leased"):
+        assert queue.put(pk, " Example-Co ")
+        if queue_state == "leased":
+            assert queue.next()["pk"] == pk
+    elif queue_state == "company_only":
+        # The company is already claimed even when no exact PK lease is visible.
+        assert queue.claim_human_outcome("example-co")
+        assert not tracking.r.sismember("applyq:inflight:pks", pk)
+    candidate = _matched_meta(_CHANGED_BODY)
+    released = tracking.update_posting_guard(
+        pk, before, candidate, source_witness=True, reader_recovery_display={})
+    if queue_state == "empty":
+        assert released
+        after = tracking.get_current(pk)
+        assert after["status"] == "found"
+        assert after["jd_text"] == candidate["text"]
+        assert after["jd_read_attempts"] == 0
+        assert tracking.r.sismember("status:found", pk)
+        assert not tracking.r.sismember("status:error", pk)
+    else:
+        assert not released
+        assert tracking.get_current(pk) == before
+        assert tracking.r.sismember("status:error", pk)
+        assert not tracking.r.sismember("status:found", pk)
+
+
+def test_reader_release_redis_retries_queue_handoff_at_actual_commit(tracking, monkeypatch):
+    if not hasattr(tracking, "r"):
+        pytest.skip("Apply queue is a Redis contract")
+    pk, before = _exhausted_row(tracking)
+    queue = ApplyQueue(tracking.r)
+    assert not tracking.r.sismember("applyq:inflight:pks", pk)
+    assert not tracking.r.lrange("applyq:co:example-co", 0, -1)
+    pipeline = tracking.r.pipeline
+    fired = []
+
+    def interleaved_pipeline(*args, **kwargs):
+        pipe = pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        def interleave(*a, **kw):
+            # The server and storage initially see no ownership. A real dequeue
+            # changes the watched queue keys without changing the tracking row.
+            if not fired:
+                fired.append(True)
+                assert queue.put(pk, before["company"])
+                assert queue.next()["pk"] == pk
+                assert tracking.get_current(pk) == before
+            return execute(*a, **kw)
+
+        monkeypatch.setattr(pipe, "execute", interleave)
+        return pipe
+
+    monkeypatch.setattr(tracking.r, "pipeline", interleaved_pipeline)
+    assert not tracking.update_posting_guard(
+        pk, before, _matched_meta(_CHANGED_BODY), source_witness=True,
+        reader_recovery_display={})
+    assert fired == [True]
+    assert tracking.r.sismember("applyq:inflight", "example-co")
+    assert tracking.r.sismember("applyq:inflight:pks", pk)
+    assert not tracking.r.lrange("applyq:co:example-co", 0, -1)
+    assert tracking.get_current(pk) == before
+    assert tracking.r.sismember("status:error", pk)
+    assert not tracking.r.sismember("status:found", pk)

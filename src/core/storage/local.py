@@ -15,6 +15,7 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
+from ..apply_queue import _BUSY, _BUSY_PKS, _KEY, _norm
 from ..ids import is_internal_pk, normalize_label, strip_label_decoration
 from ..models import AnswerScope, JobRecord, Status
 from .base import (
@@ -206,6 +207,24 @@ class RedisTracking(AbstractTracking):
                                 or not source_witness or not isinstance(inspected, dict)):
                             pipe.unwatch()
                             return False
+                        # The company lease spans the pending-to-PK lease handoff.
+                        # Watch all three keys before inspecting any queue evidence.
+                        company = current.get("company")
+                        if not isinstance(company, str) or not company.strip():
+                            pipe.unwatch()
+                            return False
+                        co = _norm(company)
+                        pending = f"{_KEY}:co:{co}"
+                        pipe.watch(_BUSY, _BUSY_PKS, pending)
+                        if pipe.sismember(_BUSY, co) or pipe.sismember(_BUSY_PKS, pk):
+                            pipe.unwatch()
+                            return False
+                        for raw_item in pipe.lrange(pending, 0, -1):
+                            item = json.loads(raw_item)
+                            if (not isinstance(item, dict) or not item.get("pk")
+                                    or item["pk"] == pk):
+                                pipe.unwatch()
+                                return False
                         patch = reader_release_patch(current, inspected, reader_recovery_display)
                     else:
                         matches = reader_guard_matches if reader_observation else guard_observation_matches

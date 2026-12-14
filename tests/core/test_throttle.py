@@ -379,3 +379,36 @@ def test_relevance_retains_deterministic_filter_and_safe_banner(quota_adapter, m
     assert _KIND in banner[0][1] and _SENTINEL not in repr(banner)
     assert _SENTINEL not in caplog.text
     quota_adapter(caught.value)
+
+
+def test_concurrent_quota_observations_warn_once_and_keep_later_deadline(monkeypatch, caplog):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from core.chatgpt_stream import _observe_response_quota
+
+    now = 1_800_000_000.0
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    monkeypatch.setattr(throttle.log, "handlers", [caplog.handler])
+    monkeypatch.setattr(throttle.log, "propagate", False)
+    response = httpx.Response(429)
+    later_response = httpx.Response(429)
+    first = {"error": {"type": _KIND, "resets_in": 7200, "message": _SENTINEL}}
+    later = {"error": {"type": _KIND, "resets_in": 7260, "message": _SENTINEL}}
+    barrier = Barrier(3)
+
+    def observe(response, payload):
+        barrier.wait(timeout=5)
+        return _observe_response_quota(response, payload)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = [pool.submit(observe, response, first),
+                   pool.submit(observe, response, first),
+                   pool.submit(observe, later_response, later)]
+        outcomes = [future.result(timeout=5) for future in futures]
+    assert all(outcome.deadline.timestamp() in (now + 7200, now + 7260)
+               for outcome in outcomes)
+    assert throttle.quota_error().deadline.timestamp() == now + 7260
+    assert sum("model quota exhausted:" in rec.getMessage() for rec in caplog.records) == 1
+    assert _SENTINEL not in caplog.text

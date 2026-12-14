@@ -15,6 +15,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
+from ..apply_queue import _BUSY, _BUSY_PKS, _KEY, _norm
 from ..ids import is_internal_pk, normalize_label, strip_label_decoration
 from ..models import AnswerScope, JobRecord, Status
 from ..tracking_identity import candidate_buckets, row_buckets
@@ -28,7 +29,8 @@ from .base import (
     tenant_pin_row_allowed,
     tenant_pin_same_witness,
     guard_observation_matches,
-    guard_patch,
+    guard_patch, reader_release_matches, reader_release_patch, reader_release_unprotected,
+    reader_guard_matches, reader_compare_fields,
     canonical_repair_row_allowed, canonical_repair_same_witness,
     canonical_repair_patch, direct_gate_patch, grants_replace_patch,
 )
@@ -259,28 +261,62 @@ class RedisTracking(AbstractTracking):
         self, pk: str, observed: dict, inspected: dict | None = None, *,
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
+        reader_recovery_display: dict | None = None,
+        reader_observation: bool = False,
     ) -> bool:
         key, hold = f"app:{pk}", f"submit_hold:{pk}"
+        recovering = reader_recovery_display is not None
+        claim = f"lock:job:{pk}"
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    self._watch_write(pipe, key, hold)
+                    self._watch_write(pipe, key, hold, *([claim] if recovering else []))
                     raw = pipe.get(key)
                     if not raw:
                         pipe.unwatch()
                         return False
                     current = json.loads(raw)
-                    if not guard_observation_matches(current, observed):
-                        pipe.unwatch()
-                        return False
-                    # A separate durable hold takes priority over review.
-                    if (reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
-                        pipe.unwatch()
-                        return False
-                    patch = guard_patch(current, inspected,
-                                        reviewed_generation=reviewed_generation,
-                                        source_witness=source_witness,
-                                        settle_refusal=settle_refusal)
+                    if recovering:
+                        if (not reader_release_matches(current, observed)
+                                or not reader_release_unprotected(current)
+                                or pipe.get(hold) is not None or pipe.exists(claim)
+                                or reviewed_generation is not None or settle_refusal
+                                or not source_witness or not isinstance(inspected, dict)):
+                            pipe.unwatch()
+                            return False
+                        # The company lease spans the pending-to-PK lease handoff.
+                        # Watch all three keys before inspecting any queue evidence.
+                        company = current.get("company")
+                        if not isinstance(company, str) or not company.strip():
+                            pipe.unwatch()
+                            return False
+                        co = _norm(company)
+                        pending = f"{_KEY}:co:{co}"
+                        pipe.watch(_BUSY, _BUSY_PKS, pending)
+                        if pipe.sismember(_BUSY, co) or pipe.sismember(_BUSY_PKS, pk):
+                            pipe.unwatch()
+                            return False
+                        for raw_item in pipe.lrange(pending, 0, -1):
+                            item = json.loads(raw_item)
+                            if (not isinstance(item, dict) or not item.get("pk")
+                                    or item["pk"] == pk):
+                                pipe.unwatch()
+                                return False
+                        patch = reader_release_patch(current, inspected, reader_recovery_display)
+                    else:
+                        matches = reader_guard_matches if reader_observation else guard_observation_matches
+                        if not matches(current, observed):
+                            pipe.unwatch()
+                            return False
+                        # A separate durable hold takes priority over review
+                        # and guarded reader settlement.
+                        if (reader_observation or reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
+                            pipe.unwatch()
+                            return False
+                        patch = guard_patch(current, inspected,
+                                            reviewed_generation=reviewed_generation,
+                                            source_witness=source_witness,
+                                            settle_refusal=settle_refusal)
                     if patch is None:
                         pipe.unwatch()
                         return False
@@ -308,18 +344,16 @@ class RedisTracking(AbstractTracking):
         """
         if set(updates) & {"jd_text", "posting_guard", "reviewed_guard_generation"}:
             raise ValueError("Use update_posting_guard for bound JD/guard changes")
-        fixed = ("jd_read_attempts", "jd_read_retry_at", "jd_read_revision",
-                 "jd_text", "jd_read_prepare_only")
-        if set(expected_reader) - set(fixed):
-            raise ValueError("Unexpected reader witness key")
+        fixed = reader_compare_fields(expected_reader)
+        guarded = "pk" in expected_reader
         wanted_status = getattr(expected_status, "value", expected_status)
-        key = f"app:{pk}"
+        key, hold = f"app:{pk}", f"submit_hold:{pk}"
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    self._watch_write(pipe, key)
+                    self._watch_write(pipe, key, *([hold] if guarded else []))
                     raw = pipe.get(key)
-                    if raw is None:
+                    if raw is None or (guarded and pipe.get(hold) is not None):
                         pipe.unwatch()
                         return False
                     row = json.loads(raw)

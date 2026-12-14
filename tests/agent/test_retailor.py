@@ -25,7 +25,6 @@ from __future__ import annotations
 import pytest
 
 from agent import run as R
-from core.storage.base import guard_observation_matches, guard_patch
 from tools import posting_guard as pg
 
 
@@ -56,18 +55,18 @@ class _Tracking:
 
     def update_posting_guard(self, pk, observed, inspected=None, *,
                              reviewed_generation=None, source_witness=False,
-                             settle_refusal=False):
-        current = self.get_current(pk)
-        if not guard_observation_matches(current, observed):
-            return False
-        patch = guard_patch(current, inspected,
-                            reviewed_generation=reviewed_generation,
-                            source_witness=source_witness,
-                            settle_refusal=settle_refusal)
-        if patch is None:
-            return False
-        self.row.update(patch)
-        return True
+                             settle_refusal=False,
+                             reader_recovery_display=None,
+                             reader_observation=False):
+        from tests.agent.test_scorer_invalid_output import _StrictTracking
+        proxy = _StrictTracking(self.row)
+        ok = proxy.update_posting_guard(
+            pk, observed, inspected, reviewed_generation=reviewed_generation,
+            source_witness=source_witness, settle_refusal=settle_refusal,
+            reader_recovery_display=reader_recovery_display,
+            reader_observation=reader_observation)
+        self.row = proxy.row
+        return ok
 
     def set_status(self, pk, status, **kw):
         self.row["status"] = getattr(status, "value", status)

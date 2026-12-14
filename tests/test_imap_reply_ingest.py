@@ -1280,3 +1280,141 @@ def test_quota_ingests_without_model_and_retries_only_exact_records(tmp_path, mo
     assert inserted == 0 and calls == [True]
     assert sorted(r["label"] for r in reply_ingest.read_records(settings)) == [
         "interview_or_scheduling", "other", "unclassified", "unclassified", "unclassified"]
+
+
+def test_short_cooldown_ingests_all_messages_without_model_or_wait(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import litellm
+    from core import throttle, config, llm_access
+
+    clock = [100.0]
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: 1_800_000_000.0 + clock[0], monotonic=lambda: clock[0],
+        sleep=lambda *_: pytest.fail("mail slept on the brake")))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    monkeypatch.setattr(throttle, "wait", lambda: pytest.fail("mail called throttle.wait"))
+    monkeypatch.setattr(throttle, "wait_async", lambda: pytest.fail("mail called throttle.wait_async"))
+    monkeypatch.setattr(config, "get_settings",
+                        lambda: SimpleNamespace(agent_model=lambda _: "chatgpt/gpt-5.4"))
+    monkeypatch.setattr(llm_access, "missing_access", lambda _: False)
+    monkeypatch.setattr(threading.current_thread(), "name", "imap-replies")
+    calls = []
+
+    def completion(**kwargs):
+        if throttle.holding():
+            pytest.fail("provider called during short cooldown")
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="interview_or_scheduling"))])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    assert throttle.note_rate_limit() == 4
+    assert throttle.holding() and throttle.quota_error() is None
+    messages = {
+        uid: f"Message-ID: <reply-{uid}@example-co.test>\r\nSubject: Reply {uid}\r\n\r\n".encode()
+        for uid in (1, 2, 3)
+    }
+    classifier = reply_ingest._production_classifier
+    settings, inserted = run_fake_ingest(tmp_path, monkeypatch,
+        FakeClient("81", messages, messages), classifier=classifier)
+    assert inserted == len(messages) and calls == []
+    before = reply_ingest.read_records(settings)
+    assert len(before) == len(messages)
+    assert all(record["label"] == "unclassified" for record in before)
+    assert clock[0] == 100.0
+
+    clock[0] += 4
+    assert not throttle.holding()
+    _, inserted = run_fake_ingest(tmp_path, monkeypatch,
+        FakeClient("81", messages, messages), classifier=classifier)
+    after = reply_ingest.read_records(settings)
+    assert inserted == 0 and len(calls) == len(messages)
+    assert {record["record_id"] for record in before} == {record["record_id"] for record in after}
+    assert all(record["label"] == "interview_or_scheduling" for record in after)
+
+
+@pytest.mark.parametrize("phase", ["before_dispatch", "first_429"])
+@pytest.mark.parametrize("direct_call", [False, True])
+def test_mail_actual_adapter_refuses_short_hold_without_wait_or_retry(
+        tmp_path, monkeypatch, phase, direct_call):
+    """The actual Responses client must veto a late hold or fresh short 429
+    before its retry machinery can park mail."""
+    from types import SimpleNamespace
+
+    import httpx
+    import litellm
+    import tenacity
+    from litellm.llms.chatgpt.authenticator import Authenticator
+    from litellm.llms.custom_httpx import llm_http_handler
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    from core import config, llm_access, reply_classifier, throttle
+    from core.chatgpt_stream import install
+
+    clock = [100.0]
+    api_base = "https://example.invalid/backend-api/codex"
+    model = "chatgpt/gpt-5.4"
+    dispatches = []
+    posts = []
+
+    def forbidden_wait(*args, **kwargs):
+        pytest.fail("mail attempted to wait or retry")
+
+    monkeypatch.setattr(threading.current_thread(), "name", "imap-replies")
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: 1_800_000_000.0 + clock[0], monotonic=lambda: clock[0],
+        sleep=forbidden_wait))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    monkeypatch.setattr(throttle, "wait", forbidden_wait)
+    monkeypatch.setattr(throttle, "wait_async", forbidden_wait)
+    retry_init = tenacity.Retrying.__init__
+
+    def no_retry_sleep(self, *args, **kwargs):
+        kwargs["sleep"] = forbidden_wait
+        retry_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(tenacity.Retrying, "__init__", no_retry_sleep)
+    monkeypatch.setattr(litellm, "num_retries", 4)
+    monkeypatch.setattr(litellm, "callbacks", [])
+    throttle.install()
+    install()
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_access_token", lambda self: "synthetic-token")
+    monkeypatch.setattr(Authenticator, "get_account_id", lambda self: "synthetic-account")
+    monkeypatch.setattr(Authenticator, "get_api_base", lambda self: api_base)
+    monkeypatch.setattr(config, "get_settings",
+                        lambda: SimpleNamespace(agent_model=lambda _: model))
+    monkeypatch.setattr(llm_access, "missing_access", lambda _: False)
+
+    def response(request):
+        dispatches.append(request.url.path)
+        assert phase == "first_429" and len(dispatches) == 1
+        assert request.url.host == "example.invalid"
+        return httpx.Response(429, request=request, headers={"Retry-After": "60"},
+                              json={"error": {"type": "rate_limit_error",
+                                              "message": "synthetic congestion"}})
+
+    real_post = HTTPHandler.post
+
+    def post(self, *args, **kwargs):
+        posts.append(True)
+        if phase == "before_dispatch":
+            throttle.note_rate_limit()
+        return real_post(self, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPHandler, "post", post)
+    with httpx.Client(transport=httpx.MockTransport(response)) as client:
+        handler = HTTPHandler(client=client)
+        monkeypatch.setattr(llm_http_handler, "_get_httpx_client", lambda *a, **kw: handler)
+        if direct_call:
+            with pytest.raises(throttle.CooldownUnavailable):
+                litellm.completion(model=model, api_base=api_base,
+                                   messages=[{"role": "user", "content": "Synthetic"}])
+        else:
+            assert reply_classifier.classify("Synthetic reply") == "unclassified"
+    assert posts == [True]
+    assert dispatches == (["/backend-api/codex/responses"] if phase == "first_429" else [])
+    assert throttle.holding() and throttle.quota_error() is None
+    assert clock[0] == 100.0

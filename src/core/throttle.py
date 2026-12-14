@@ -18,6 +18,8 @@ import asyncio
 import math
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 
 from .logging import get_logger
@@ -43,6 +45,7 @@ _last_limit = 0.0       # when we last saw one
 # Unlike short congestion, exhaustion must release workers, not park them.
 _quota_until = 0.0  # UTC epoch seconds; only validated provider evidence sets this
 _QUOTA_KIND = "usage_limit_reached"
+_NONWAITING = ContextVar("appliedin_nonwaiting_model", default=False)
 
 
 class QuotaUnavailable(RuntimeError):
@@ -54,6 +57,42 @@ class QuotaUnavailable(RuntimeError):
         self.deadline = datetime.fromtimestamp(deadline, timezone.utc)
         self.limited_until = self.deadline.isoformat()
         super().__init__(f"{self.kind}: model unavailable until {self.limited_until}")
+
+
+class CooldownUnavailable(RuntimeError):
+    """Sanitized short-cooldown refusal for nonwaiting model callers."""
+
+    def __init__(self):
+        super().__init__("rate_limit: model temporarily unavailable; retry later")
+
+
+def holding() -> bool:
+    """Read either active brake deadline without sleeping or changing state."""
+    with _lock:
+        return _quota_until > time.time() or _resume_at > time.monotonic()
+
+
+def fail_fast() -> bool:
+    return _NONWAITING.get() or threading.current_thread().name == "imap-replies"
+
+
+@contextmanager
+def nonwaiting(enabled: bool = True):
+    """Carry mail admission policy through nested adapter calls."""
+    token = _NONWAITING.set(enabled or fail_fast())
+    try:
+        yield
+    finally:
+        _NONWAITING.reset(token)
+
+
+def admit_now() -> None:
+    """Refuse either active hold atomically, preserving the typed quota outcome."""
+    with _lock:
+        if _quota_until > time.time():
+            raise QuotaUnavailable(_quota_until)
+        if _resume_at > time.monotonic():
+            raise CooldownUnavailable()
 
 
 def quota_error() -> QuotaUnavailable | None:
@@ -116,6 +155,9 @@ def _remaining() -> float:
 
 def wait() -> None:
     """Wait only for short congestion; known quota is a retryable refusal."""
+    if fail_fast():
+        admit_now()
+        return
     while True:
         remaining = _remaining()
         if remaining <= 0:
@@ -124,6 +166,9 @@ def wait() -> None:
 
 
 async def wait_async() -> None:
+    if fail_fast():
+        admit_now()
+        return
     while True:
         remaining = _remaining()
         if remaining <= 0:
@@ -181,12 +226,16 @@ def install() -> None:
         def log_pre_api_call(self, model, messages, kwargs):  # noqa: ANN001, ANN201, ARG002
             # A logging hook is not a reliable veto. The completion and
             # HTTP request boundaries own the refusal.
+            if fail_fast():
+                return
             try:
                 wait()
             except QuotaUnavailable:
                 pass
 
         async def async_log_pre_api_call(self, model, messages, kwargs):  # noqa: ANN001, ANN201, ARG002
+            if fail_fast():
+                return
             try:
                 await wait_async()
             except QuotaUnavailable:

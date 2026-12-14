@@ -203,7 +203,7 @@ _HOOK_LOCK = threading.Lock()
 
 
 class _QuotaStop(BaseException):
-    def __init__(self, outcome: throttle.QuotaUnavailable):
+    def __init__(self, outcome: throttle.QuotaUnavailable | throttle.CooldownUnavailable):
         self.outcome = outcome
         super().__init__(str(outcome))
 
@@ -211,16 +211,22 @@ class _QuotaStop(BaseException):
 def _request_gate(request):
     if _IN_COMPLETION.get():
         try:
-            throttle.wait()
-        except throttle.QuotaUnavailable as exc:
+            if throttle.fail_fast():
+                throttle.admit_now()
+            else:
+                throttle.wait()
+        except (throttle.QuotaUnavailable, throttle.CooldownUnavailable) as exc:
             raise _QuotaStop(exc) from None
 
 
 async def _async_request_gate(request):
     if _IN_COMPLETION.get():
         try:
-            await throttle.wait_async()
-        except throttle.QuotaUnavailable as exc:
+            if throttle.fail_fast():
+                throttle.admit_now()
+            else:
+                await throttle.wait_async()
+        except (throttle.QuotaUnavailable, throttle.CooldownUnavailable) as exc:
             raise _QuotaStop(exc) from None
 
 
@@ -345,7 +351,12 @@ def _response_quota(response):
         response.read()
         outcome = _observe_response_quota(response, response.json())
     except (ValueError, RuntimeError):
-        return
+        outcome = None
+    if outcome is None and throttle.fail_fast():
+        # Mail can retry on a later poll. Publish the ordinary shared hold
+        # but unwind before the adapter's Retry-After sleep or SDK retry.
+        throttle.note_rate_limit()
+        outcome = throttle.CooldownUnavailable()
     if outcome is not None:
         response.close()
         raise _QuotaStop(outcome)
@@ -363,7 +374,12 @@ async def _async_response_quota(response):
         await response.aread()
         outcome = _observe_response_quota(response, response.json())
     except (ValueError, RuntimeError):
-        return
+        outcome = None
+    if outcome is None and throttle.fail_fast():
+        # Mail can retry on a later poll. Publish the ordinary shared hold
+        # but unwind before the adapter's Retry-After sleep or SDK retry.
+        throttle.note_rate_limit()
+        outcome = throttle.CooldownUnavailable()
     if outcome is not None:
         await response.aclose()
         raise _QuotaStop(outcome)
@@ -409,27 +425,35 @@ def _prepare_attempt_hooks(args, kwargs, *, asynchronous):
 
 def _wrap_completion(original: Any) -> Any:
     def completion(*args: Any, **kwargs: Any) -> Any:
-        nested = _IN_COMPLETION.get()
-        token = _IN_COMPLETION.set(True)
-        try:
-            if not nested:
-                throttle.wait()
-                _prepare_attempt_hooks(args, kwargs, asynchronous=False)
-            if not _chatgpt_nonstream(args, kwargs):
-                return _explicit_stream(original(*args, **kwargs), args, kwargs, nested)
-            forwarded = dict(kwargs)
-            forwarded["stream"] = True
-            stream = original(*args, **forwarded)
-            return _assemble(_collect_sync(stream), _messages(args, kwargs))
-        except _QuotaStop as exc:
-            if nested:
+        with throttle.nonwaiting(throttle.fail_fast()):
+            nested = _IN_COMPLETION.get()
+            token = _IN_COMPLETION.set(True)
+            try:
+                if not nested:
+                    if throttle.fail_fast():
+                        throttle.admit_now()
+                        # Only mail defers to a later poll instead of an SDK retry.
+                        kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
+                    else:
+                        throttle.wait()
+                    _prepare_attempt_hooks(args, kwargs, asynchronous=False)
+                    if throttle.fail_fast():
+                        throttle.admit_now()
+                if not _chatgpt_nonstream(args, kwargs):
+                    return _explicit_stream(original(*args, **kwargs), args, kwargs, nested)
+                forwarded = dict(kwargs)
+                forwarded["stream"] = True
+                stream = original(*args, **forwarded)
+                return _assemble(_collect_sync(stream), _messages(args, kwargs))
+            except _QuotaStop as exc:
+                if nested:
+                    raise
+                raise exc.outcome from None
+            except Exception as exc:
+                _sanitize_auth_failure(exc, args, kwargs)
                 raise
-            raise exc.outcome from None
-        except Exception as exc:
-            _sanitize_auth_failure(exc, args, kwargs)
-            raise
-        finally:
-            _IN_COMPLETION.reset(token)
+            finally:
+                _IN_COMPLETION.reset(token)
 
     completion.__name__ = "completion"
     completion.__doc__ = original.__doc__
@@ -438,27 +462,35 @@ def _wrap_completion(original: Any) -> Any:
 
 def _wrap_acompletion(original: Any) -> Any:
     async def acompletion(*args: Any, **kwargs: Any) -> Any:
-        nested = _IN_COMPLETION.get()
-        token = _IN_COMPLETION.set(True)
-        try:
-            if not nested:
-                await throttle.wait_async()
-                _prepare_attempt_hooks(args, kwargs, asynchronous=True)
-            if not _chatgpt_nonstream(args, kwargs):
-                return _explicit_stream(await original(*args, **kwargs), args, kwargs, nested)
-            forwarded = dict(kwargs)
-            forwarded["stream"] = True
-            stream = await original(*args, **forwarded)
-            return _assemble(await _collect_async(stream), _messages(args, kwargs))
-        except _QuotaStop as exc:
-            if nested:
+        with throttle.nonwaiting(throttle.fail_fast()):
+            nested = _IN_COMPLETION.get()
+            token = _IN_COMPLETION.set(True)
+            try:
+                if not nested:
+                    if throttle.fail_fast():
+                        throttle.admit_now()
+                        # Only mail defers to a later poll instead of an SDK retry.
+                        kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
+                    else:
+                        await throttle.wait_async()
+                    _prepare_attempt_hooks(args, kwargs, asynchronous=True)
+                    if throttle.fail_fast():
+                        throttle.admit_now()
+                if not _chatgpt_nonstream(args, kwargs):
+                    return _explicit_stream(await original(*args, **kwargs), args, kwargs, nested)
+                forwarded = dict(kwargs)
+                forwarded["stream"] = True
+                stream = await original(*args, **forwarded)
+                return _assemble(await _collect_async(stream), _messages(args, kwargs))
+            except _QuotaStop as exc:
+                if nested:
+                    raise
+                raise exc.outcome from None
+            except Exception as exc:
+                _sanitize_auth_failure(exc, args, kwargs)
                 raise
-            raise exc.outcome from None
-        except Exception as exc:
-            _sanitize_auth_failure(exc, args, kwargs)
-            raise
-        finally:
-            _IN_COMPLETION.reset(token)
+            finally:
+                _IN_COMPLETION.reset(token)
 
     acompletion.__name__ = "acompletion"
     acompletion.__doc__ = original.__doc__

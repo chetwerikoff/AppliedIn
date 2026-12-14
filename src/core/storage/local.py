@@ -28,6 +28,7 @@ from .base import (
     tenant_pin_same_witness,
     guard_observation_matches,
     guard_patch, reader_release_matches, reader_release_patch, reader_release_unprotected,
+    reader_guard_matches, reader_compare_fields,
     canonical_repair_row_allowed, canonical_repair_same_witness,
     canonical_repair_patch, direct_gate_patch, grants_replace_patch,
 )
@@ -183,6 +184,7 @@ class RedisTracking(AbstractTracking):
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
         reader_recovery_display: dict | None = None,
+        reader_observation: bool = False,
     ) -> bool:
         key, hold = f"app:{pk}", f"submit_hold:{pk}"
         recovering = reader_recovery_display is not None
@@ -206,11 +208,13 @@ class RedisTracking(AbstractTracking):
                             return False
                         patch = reader_release_patch(current, inspected, reader_recovery_display)
                     else:
-                        if not guard_observation_matches(current, observed):
+                        matches = reader_guard_matches if reader_observation else guard_observation_matches
+                        if not matches(current, observed):
                             pipe.unwatch()
                             return False
-                        # A separate durable hold takes priority over review.
-                        if (reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
+                        # A separate durable hold takes priority over review
+                        # and guarded reader settlement.
+                        if (reader_observation or reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
                             pipe.unwatch()
                             return False
                         patch = guard_patch(current, inspected,
@@ -243,18 +247,16 @@ class RedisTracking(AbstractTracking):
         """
         if set(updates) & {"jd_text", "posting_guard", "reviewed_guard_generation"}:
             raise ValueError("Use update_posting_guard for bound JD/guard changes")
-        fixed = ("jd_read_attempts", "jd_read_retry_at", "jd_read_revision",
-                 "jd_text", "jd_read_prepare_only")
-        if set(expected_reader) - set(fixed):
-            raise ValueError("Unexpected reader witness key")
+        fixed = reader_compare_fields(expected_reader)
+        guarded = "pk" in expected_reader
         wanted_status = getattr(expected_status, "value", expected_status)
-        key = f"app:{pk}"
+        key, hold = f"app:{pk}", f"submit_hold:{pk}"
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key)
+                    pipe.watch(key, *([hold] if guarded else []))
                     raw = pipe.get(key)
-                    if raw is None:
+                    if raw is None or (guarded and pipe.get(hold) is not None):
                         pipe.unwatch()
                         return False
                     row = json.loads(raw)

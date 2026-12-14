@@ -514,6 +514,29 @@ def named_reader_exhausted(row: dict) -> bool:
             and row.get("fail_kind") in _READER_EXHAUSTION_MARKERS | {None, ""})
 
 
+# The guard-aware form of the reader CAS carries one fixed, presence-sensitive
+# row observation. The ordinary five-field admission witness stays unchanged.
+_READER_GUARD_FIELDS = tuple(dict.fromkeys(CANONICAL_REPAIR_FIELDS + _READER_RELEASE_FIELDS))
+
+
+def guarded_reader_witness(row: dict) -> dict:
+    return {key: row[key] for key in _READER_GUARD_FIELDS if key in row}
+
+
+def reader_guard_matches(current: dict | None, original: dict) -> bool:
+    return (isinstance(current, dict)
+            and guarded_reader_witness(current) == guarded_reader_witness(original))
+
+
+def reader_compare_fields(expected: dict) -> tuple[str, ...]:
+    # A guarded settlement includes the original PK (even if an old row has
+    # no guard attribute yet). No arbitrary caller-selected compare fields.
+    fields = _READER_GUARD_FIELDS if "pk" in expected else REPAIR_READER_FIELDS
+    if set(expected) - set(fields):
+        raise ValueError("Unexpected reader witness key")
+    return fields
+
+
 def reader_release_fields(original: dict, current: dict) -> tuple[str, ...]:
     return tuple(dict.fromkeys(
         canonical_repair_witness_fields(original)
@@ -537,7 +560,9 @@ def reader_release_unprotected(row: dict) -> bool:
                 "gate_reason", "gate_pending", "gate_call_id", "gate_generation",
                 "review_state", "review_expires_at", "submit_uncertain",
                 "submission_uncertain", "browser_started_at", "form_submitted_at",
-                "apply_started_at", "application_attempted_at")))
+                "apply_started_at", "application_attempted_at",
+                "approval", "approved", "approved_at", "human_approved",
+                "human_approved_answers", "fields", "screenshot_s3_key")))
 
 
 def reader_release_patch(row: dict, inspected: dict, display: dict) -> dict | None:
@@ -599,8 +624,12 @@ class AbstractTracking(ABC):
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
         reader_recovery_display: dict | None = None,
+        reader_observation: bool = False,
     ) -> bool:
         """Atomically compare original row/guard witnesses and patch guard fields.
+
+        reader_observation binds non-direct reader metadata to its original
+        identity, guard, protection and reader generation at commit.
 
         With reader_recovery_display, release named reader exhaustion only in
         the same conditional write as independently matched, genuinely new JD.
@@ -622,6 +651,8 @@ class AbstractTracking(ABC):
                          updates: dict, *, expected_reader: dict) -> bool:
         """Atomically patch an existing row whose status and exact reader
         witness match. An absent witness key requires attribute absence.
+        Reader metadata settlement may use guarded_reader_witness instead of
+        the ordinary five reader fields, binding the exact merged guard too.
         Conditional mismatch returns False; storage exceptions propagate.
         """
 

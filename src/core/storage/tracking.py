@@ -19,7 +19,7 @@ from .base import (
     tenant_pin_witness_fields, tenant_pin_same_witness,
     guard_observation_matches, guard_patch, _GUARD_COMPARE,
     reader_release_matches, reader_release_patch, reader_release_unprotected,
-    reader_release_fields,
+    reader_release_fields, reader_guard_matches, reader_compare_fields, guarded_reader_witness,
     DIRECT_GATE_COMPARE, direct_gate_patch, grants_replace_patch,
     canonical_repair_row_allowed, canonical_repair_same_witness,
     canonical_repair_witness_fields, canonical_repair_patch,
@@ -91,6 +91,7 @@ class TrackingStore(AbstractTracking):
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
         reader_recovery_display: dict | None = None,
+        reader_observation: bool = False,
     ) -> bool:
         """Read the base table consistently, then compare at UpdateItem commit."""
         current = self.get_current(pk)
@@ -103,13 +104,15 @@ class TrackingStore(AbstractTracking):
             patch = reader_release_patch(current, inspected, reader_recovery_display)
             compare_fields = reader_release_fields(observed, current)
         else:
-            if not guard_observation_matches(current, observed):
+            matches = reader_guard_matches if reader_observation else guard_observation_matches
+            if not matches(current, observed):
                 return False
             patch = guard_patch(current, inspected,
                                 reviewed_generation=reviewed_generation,
                                 source_witness=source_witness,
                                 settle_refusal=settle_refusal)
-            compare_fields = _GUARD_COMPARE
+            compare_fields = (reader_compare_fields(guarded_reader_witness(observed))
+                              if reader_observation else _GUARD_COMPARE)
         if patch is None:
             return False
         names, values, conditions = {"#pk": "pk"}, {}, ["attribute_exists(#pk)"]
@@ -183,10 +186,7 @@ class TrackingStore(AbstractTracking):
         """
         if set(updates) & {"jd_text", "posting_guard", "reviewed_guard_generation"}:
             raise ValueError("Use update_posting_guard for bound JD/guard changes")
-        fixed = ("jd_read_attempts", "jd_read_retry_at", "jd_read_revision",
-                 "jd_text", "jd_read_prepare_only")
-        if set(expected_reader) - set(fixed):
-            raise ValueError("Unexpected reader witness key")
+        fixed = reader_compare_fields(expected_reader)
         names = {"#pk": "pk", "#s": "status"}
         values = {":old_status": getattr(expected_status, "value", expected_status)}
         conditions = ["attribute_exists(#pk)", "#s = :old_status"]

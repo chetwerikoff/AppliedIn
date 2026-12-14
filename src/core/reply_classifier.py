@@ -17,10 +17,13 @@ def validated_label(candidate) -> str:
 def classify(text: str) -> str:
     """Classify only the transient body prefix; never expose mail as instructions."""
     try:
+        from core import throttle
         from core.config import get_settings
         from core.llm_access import missing_access
         from litellm import completion
 
+        if throttle.quota_error() is not None:
+            return "unclassified"
         settings = get_settings()
         model = settings.agent_model("relevance")
         if not model or missing_access(settings):

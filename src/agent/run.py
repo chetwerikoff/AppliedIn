@@ -2159,6 +2159,9 @@ def resume_job(pk: str, answer: str, stores: Any = None, *,
                 'detail': 'This owner question is no longer the pending one; '
                           'refresh and answer the current question.'}
     approval = form_label is None and question.startswith("Ready to apply")
+    if (form_label is None and not approval and row.get("gate_source") != "applier"
+            and call_id != "direct" and (quota := throttle.quota_error()) is not None):
+        return _run(_resume_gate_quota_refusal(pk, row, stores, quota))
     if (form_label is not None
             or (question and not approval
                 and answer.strip().lower() not in ("", "approved"))):
@@ -2767,6 +2770,33 @@ def _resume_pdf_path(row: dict) -> str:
     return str(p.resolve()) if p.exists() else ""
 
 
+def _same_model_gate(expected: dict, current: dict) -> bool:
+    return all(expected.get(k) == current.get(k) for k in (
+        "gate_call_id", "gate_source", "gate_pending", "gate_generation", "gate_reason"))
+
+
+async def _resume_gate_quota_refusal(pk: str, row: dict, stores: Any,
+                                    quota: throttle.QuotaUnavailable) -> dict:
+    check = _reader_check(pk, row, stores)
+    if check:
+        return check
+    current = stores.tracking.get_current(pk)
+    if not current or not _same_model_gate(row, current):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    if _historical_relative(current):
+        return _relative_attention(pk, stores)
+    session = await _session_service().get_session(app_name=_APP, user_id=_USER, session_id=pk)
+    if session is None or _stale_posting(session, current, current.get("jd_text") or ""):
+        return {"result": "gated", "pk": pk, "reason": "posting_guard_review_required",
+                "detail": "Posting changed; reopen and re-tailor with the current JD."}
+    check = _reader_check(pk, row, stores)
+    if check:
+        return check
+    if not _same_model_gate(row, stores.tracking.get_current(pk) or {}):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    return _quota_refusal(pk, quota, manual=True)
+
+
 async def _resume_job_async(pk: str, answer: str, call_id: str, stores: Any) -> dict:
     sessions = _session_service()
     current = stores.tracking.get_current(pk)
@@ -2778,12 +2808,25 @@ async def _resume_job_async(pk: str, answer: str, call_id: str, stores: Any) -> 
     if session is None or _stale_posting(session, current, current.get("jd_text") or ""):
         return {"result": "gated", "pk": pk, "reason": "posting_guard_review_required",
                 "detail": "Posting changed; reopen and re-tailor with the current JD."}
+    if (quota := throttle.quota_error()) is not None:
+        return _resume_gate_quota_result(pk, current, call_id, stores, quota)
     runner = Runner(agent=root_agent, app_name=_APP, session_service=sessions)
     # Answer the pending long-running ask_human call.
     resp = types.Content(role="user", parts=[types.Part(
         function_response=types.FunctionResponse(
             id=call_id, name="ask_human", response={"answer": answer}))])
-    return await _drive_async(runner, pk, resp, stores)
+    return await _drive_async(runner, pk, resp, stores, gate_observed=current)
+
+
+def _resume_gate_quota_result(pk: str, current: dict, call_id: str, stores: Any,
+                              quota: throttle.QuotaUnavailable) -> dict:
+    check = _reader_check(pk, current, stores)
+    if check:
+        return check
+    if (current.get("gate_call_id") != call_id
+            or not _same_model_gate(current, stores.tracking.get_current(pk) or {})):
+        return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+    return _quota_refusal(pk, quota, manual=True)
 
 
 def _active_apply_lease(pk: str, stores: Any) -> bool | None:
@@ -3385,9 +3428,12 @@ def _pdf_patch(pk: str, stores: Any, changes: dict) -> dict | None:
 
 async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
                        prepare_only: bool = False, no_enqueue: bool = False,
-                       observed: dict | None = None) -> dict:
+                       observed: dict | None = None, gate_observed: dict | None = None) -> dict:
     from .graph import _PDF_INVOCATION
-    row = observed if observed is not None else stores.tracking.get(pk) or {}
+    row = (observed if observed is not None else gate_observed
+           if gate_observed is not None else stores.tracking.get(pk) or {})
+    if gate_observed is not None and (quota := throttle.quota_error()) is not None:
+        return _resume_gate_quota_result(pk, row, row.get("gate_call_id"), stores, quota)
     if observed is not None:
         check = _reader_check(pk, row, stores)
         if check or row.get("status") != "tailoring":
@@ -3430,6 +3476,23 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
             return {"result": "deferred", "pk": pk,
                     "reason": quota.kind if quota is not None else "scorer_model_error",
                     "detail": detail}
+        if gate_observed is not None and isinstance(exc, throttle.QuotaUnavailable):
+            # The session may already have consumed the answer. Never replay it
+            # or resurrect old gate authority; settle only this invocation.
+            check = _reader_check(pk, current, stores)
+            if check:
+                return check
+            if not _same_model_gate(current, stores.tracking.get_current(pk) or {}):
+                return {"result": "conflict", "pk": pk, "reason": "gate_changed"}
+            refusal = _quota_refusal(pk, exc, reopen=True)
+            problem = _pdf_patch(pk, stores, {
+                "status": Status.ERROR, "fail_kind": exc.kind,
+                "error": refusal["detail"], "fail_reason": refusal["detail"],
+                "match_score": None, "resume_s3_key": "", "resume_tex_key": "",
+                "resume_seed": "", "gate_reason": "", "gate_pending": {},
+                "gate_call_id": "", "gate_source": "", "apply_requested_at": "",
+            })
+            return problem or refusal
         if (observed is not None and not isinstance(exc, ScorerInvalidOutput)
                 and current.get("status") == "tailoring"):
             # Tool/PDF commits advance the witness. Use this invocation's latest

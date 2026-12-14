@@ -420,12 +420,16 @@ def _relative_attention(pk: str, stores: Any, *,
     return {"result": "gated", "pk": pk, "reason": reason, "detail": detail}
 
 
-def _reader_patch(pk: str, row: dict, stores: Any, changes: dict) -> tuple[bool, dict]:
+def _reader_patch(pk: str, row: dict, stores: Any, changes: dict, *,
+                  guarded: bool = False) -> tuple[bool, dict]:
     """One conditional partial commit against the same observed generation."""
+    from core.storage.base import guarded_reader_witness
+
     patch = dict(changes)
     patch["jd_read_revision"] = int(row.get("jd_read_revision") or 0) + 1
+    expected = guarded_reader_witness(row) if guarded else _reader_witness(row)
     ok = stores.tracking.update_if_status(
-        pk, row.get("status"), patch, expected_reader=_reader_witness(row))
+        pk, row.get("status"), patch, expected_reader=expected)
     return ok, {**row, **{key: getattr(value, "value", value) if key == "status" else value
                          for key, value in patch.items()}}
 
@@ -635,7 +639,7 @@ def _defer_posting_read(pk: str, row: dict, stores: Any, reason: str) -> dict:
                           row.get("fail_kind") if legacy else ""),
             "fail_reason": row.get("fail_reason", "") if legacy else "",
             "error": detail if exhausted else row.get("error", "") if legacy else "",
-        })
+        }, guarded=True)
     except Exception as exc:
         return _reader_storage_error(pk, stores, row, exc)
     if not committed:
@@ -728,7 +732,7 @@ async def _run_job_async(pk: str, row: dict, stores: Any, *,
                 "fail_kind": "", "error": "",
                 "jd_read_attempts": 0, "jd_read_retry_at": None,
                 "jd_read_error": "",
-            })
+            }, guarded=True)
         except Exception as exc:
             return _reader_storage_error(pk, stores, row, exc)
         if not committed:
@@ -792,7 +796,7 @@ async def _run_job_async(pk: str, row: dict, stores: Any, *,
             "scorer_retry_at": None,
             # The refusal itself is settled only once the new generation is bound.
             **(_REFUSAL_MARKER_CLEARED if guard_recovery is not None else {}),
-        })
+        }, guarded=True)
     except Exception as exc:
         return _reader_storage_error(pk, stores, row, exc)
     if not committed:
@@ -1056,7 +1060,7 @@ async def _jd_meta(row: dict, *, yielding: bool = True,
 def _commit_posting_meta(pk: str, observed: dict, meta: dict,
                          stores: Any) -> dict | None:
     """Commit guarded JD and source provenance against the observed posting."""
-    from core.storage.base import guard_observation_matches
+    from core.storage.base import guard_observation_matches, guard_patch, reader_guard_matches
     from tools import posting_guard as pg
 
     current = stores.tracking.get_current(pk)
@@ -1066,16 +1070,17 @@ def _commit_posting_meta(pk: str, observed: dict, meta: dict,
             or _reader_witness(current) != _reader_witness(observed)
             or not pg.valid(meta.get("text"), meta.get("posting_guard"))):
         return None
-    # Direct approval must carry the frozen pre-read observation through the
-    # guarded write. Other JD read paths retain their own reader generation CAS.
+    # Direct approval retains its existing guard contract. Other readers
+    # must also bind the original reader generation and failure evidence in
+    # the actual metadata CAS, rather than rebasing onto a same-status GET.
     direct = observed.get("status") == Status.SUBMITTING.value
-    if direct and (not guard_observation_matches(current, observed)
-                   or submit_hold.blocked(pk, current, tracking=stores.tracking)):
+    matches = guard_observation_matches if direct else reader_guard_matches
+    if (not matches(current, observed)
+            or submit_hold.blocked(pk, current, tracking=stores.tracking)):
         return None
     from tools import jd as _jd
 
-    source_witness = _jd.matched_source_witness(
-        observed if direct else current, meta)
+    source_witness = _jd.matched_source_witness(observed, meta)
     title_seen = pg.analyze(current.get("title") or "")
     if title_seen["posting_guard"]["reasons"]:
         meta = {**meta, **pg.merge(meta["text"],
@@ -1088,9 +1093,13 @@ def _commit_posting_meta(pk: str, observed: dict, meta: dict,
             old = pg.projection(current.get("jd_text") or "", old)["posting_guard"]
         expected = pg.merge(meta["text"], meta["posting_guard"], old,
                             source_witness=source_witness)
+    else:
+        expected_patch = guard_patch(observed, meta, source_witness=source_witness)
+        if expected_patch is None:
+            return None
     if not stores.tracking.update_posting_guard(
-            pk, observed if direct else current, meta,
-            source_witness=source_witness):
+            pk, observed, meta, source_witness=source_witness,
+            **({} if direct else {"reader_observation": True})):
         return None
     updated = stores.tracking.get_current(pk)
     if (not updated or updated.get("pk") != pk
@@ -1105,7 +1114,14 @@ def _commit_posting_meta(pk: str, observed: dict, meta: dict,
                 or _reader_witness(updated) != _reader_witness(expected_row)
                 or submit_hold.blocked(pk, updated, tracking=stores.tracking)):
             return None
-    return updated
+        return updated
+    expected_row = {**observed, **expected_patch}
+    if (not reader_guard_matches(updated, expected_row)
+            or submit_hold.blocked(pk, updated, tracking=stores.tracking)):
+        return None
+    # A later GET is confirmation only. The next reset uses our own merged
+    # witness and checks the guard again at its conditional commit.
+    return expected_row
 
 def _guard_refusal(pk: str, stores: Any, *, observed: dict | None = None,
                    detail: str | None = None) -> dict:
@@ -1322,7 +1338,7 @@ def prefetch_browser_jds(rows: list[dict], stores: Any) -> int:
                 try:
                     if not _reader_check(observed["pk"], observed, stores):
                         _reader_patch(observed["pk"], observed, stores,
-                                      {"status": Status.FOUND})
+                                      {"status": Status.FOUND}, guarded=True)
                 except Exception as exc:
                     _reader_storage_error(observed["pk"], stores, observed, exc)
             for pk in claimed:
@@ -1372,7 +1388,7 @@ def _settle_prefetched_posting(pk: str, observed: dict, url: str,
                     if observed.get("fail_kind") in {
                         "no_jd", "jd_reader_exhausted", "posting_reader_unavailable"} else {})}
     try:
-        committed, _ = _reader_patch(pk, observed, stores, patch)
+        committed, _ = _reader_patch(pk, observed, stores, patch, guarded=True)
     except Exception as exc:
         _reader_storage_error(pk, stores, observed, exc)
         return False, False

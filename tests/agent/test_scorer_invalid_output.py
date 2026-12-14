@@ -22,7 +22,10 @@ from pydantic import Field
 from agent import graph as G
 from agent import run as R
 from core.models import Status
-from core.storage.base import guard_observation_matches, guard_patch
+from core.storage.base import (
+    guard_observation_matches, guard_patch, reader_compare_fields,
+    reader_guard_matches,
+)
 from tools import posting_guard as pg
 from tools.schema import MatchScore
 
@@ -73,9 +76,13 @@ class _StrictTracking:
 
     def update_posting_guard(self, pk, observed, inspected=None, *,
                              reviewed_generation=None, source_witness=False,
-                             settle_refusal=False):
+                             settle_refusal=False,
+                             reader_recovery_display=None,
+                             reader_observation=False):
+        assert reader_recovery_display is None, "scorer runs settle no recovery display"
         current = self.get_current(pk)
-        if current.get("pk") != pk or not guard_observation_matches(current, observed):
+        matches = reader_guard_matches if reader_observation else guard_observation_matches
+        if current.get("pk") != pk or not matches(current, observed):
             return False
         patch = guard_patch(current, inspected,
                             reviewed_generation=reviewed_generation,
@@ -93,12 +100,10 @@ class _StrictTracking:
 
     def update_if_status(self, pk, expected_status, updates, *, expected_reader):
         """Model the tracking CAS without relaxing the scorer's real runner."""
-        reader_fields = (
-            "jd_read_attempts", "jd_read_retry_at", "jd_read_revision",
-            "jd_text", "jd_read_prepare_only",
-        )
-        if set(expected_reader) - set(reader_fields):
-            raise ValueError("Unexpected reader witness key")
+        # The real CAS admits the narrow reader witness or the wider guarded
+        # witness (original identity/guard/protection included); reject
+        # arbitrary caller-selected keys exactly as the backends do.
+        reader_fields = reader_compare_fields(expected_reader)
         status = getattr(expected_status, "value", expected_status)
         if self.row.get("pk") != pk or self.row.get("status") != status:
             return False

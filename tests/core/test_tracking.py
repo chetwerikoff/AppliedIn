@@ -122,6 +122,7 @@ def test_redis_atomic_reader_witness_preserves_unrelated_fields_and_indexes():
     from core.storage.local import RedisTracking
 
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     pk = "example-co#job-1"
     assert tracking.put_new(_synthetic_job())
     tracking.set_status(pk, Status.FOUND, attempts=7, company="example-co",
@@ -162,6 +163,7 @@ def test_redis_watch_collision_retries_without_rebasing_reader_witness(monkeypat
 
     client = fakeredis.FakeRedis(decode_responses=True)
     tracking = RedisTracking(client)
+    tracking.rebuild_indexes()
     pk = "example-co#job-1"
     assert tracking.put_new(_synthetic_job())
     tracking.set_status(pk, Status.FOUND, jd_read_revision=4,
@@ -224,7 +226,9 @@ from core.storage.local import RedisTracking
 @pytest.fixture(params=["redis", "dynamo"])
 def repair_backend(request, aws):
     if request.param == "redis":
-        return RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+        tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+        tracking.rebuild_indexes()
+        return tracking
     make_applications_table()
     return TrackingStore("applications")
 
@@ -252,6 +256,7 @@ def test_generic_status_and_reader_cas_cannot_split_guard(repair_backend, field,
 def test_redis_status_only_legacy_upsert_preserves_indexes_and_no_guard():
     """An old status-only bookkeeping write is not permission to write JD."""
     store = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    store.rebuild_indexes()
     pk = "example-co#synthetic-marker"
     store.set_status(pk, Status.FOUND, note="synthetic")
     assert store.get(pk) == {"pk": pk, "status": "found", "note": "synthetic"}
@@ -542,6 +547,7 @@ def test_redis_watch_race_refuses_protected_state_without_rebasing(
 ):
     client = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(client)
+    store.rebuild_indexes()
     pk, before, job = _repair_seed(store, status="found")
     original_pipeline = client.pipeline
     injected = [False]
@@ -571,6 +577,7 @@ def test_redis_watch_race_refuses_protected_state_without_rebasing(
 def test_redis_durable_hold_existing_and_added_under_watch(monkeypatch):
     client = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(client)
+    store.rebuild_indexes()
     pk, before, job = _repair_seed(store, status="found")
     hold_key = f"submit_hold:{pk}"
     client.set(hold_key, "corrupt-hold")
@@ -608,6 +615,7 @@ def test_redis_durable_hold_existing_and_added_under_watch(monkeypatch):
 def test_redis_unrelated_field_wins_watch_contention_and_is_preserved(monkeypatch):
     client = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(client)
+    store.rebuild_indexes()
     pk, before, job = _repair_seed(store)
     original_pipeline = client.pipeline
     injected = [False]
@@ -639,6 +647,7 @@ def test_redis_unrelated_field_wins_watch_contention_and_is_preserved(monkeypatc
 def test_redis_found_reader_aba_cycle_defeats_stale_repair(monkeypatch):
     client = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(client)
+    store.rebuild_indexes()
     pk, before, job = _repair_seed(store, status="found")
     original_pipeline = client.pipeline
     injected = [False]
@@ -679,6 +688,7 @@ def test_repair_storage_faults_propagate_not_benign_conflicts(aws, monkeypatch):
         _repair_call(dynamo, before)
 
     redis = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    redis.rebuild_indexes()
     _, before_redis, _ = _repair_seed(redis)
     def error_pipeline(*args, **kwargs):
         raise RuntimeError("synthetic Redis outage")
@@ -788,6 +798,7 @@ def test_redis_initial_board_pin_is_in_conditional_value(monkeypatch):
 
     monkeypatch.setattr(raw, "pipeline", spy_pipeline)
     store = RedisTracking(raw)
+    store.rebuild_indexes()
     job = JobRecord(
         company="example-co", job_id="731205", title="Platform Engineer",
         jd_url="https://careers.example-co.test/openings/engineer?gh_jid=731205",
@@ -839,6 +850,7 @@ def test_missing_pin_is_the_only_storage_change_on_both_backends(repair_backend)
 def test_redis_pin_watches_row_and_empty_independent_hold(monkeypatch):
     raw = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(raw)
+    store.rebuild_indexes()
     job, before = _pin_seed(store)
     raw.set(f"submit_hold:{job.pk}", "")
     assert not store.add_missing_greenhouse_pin(
@@ -877,6 +889,7 @@ def test_redis_pin_watches_row_and_empty_independent_hold(monkeypatch):
 def test_redis_pin_original_witness_rejects_race(monkeypatch, changed):
     raw = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(raw)
+    store.rebuild_indexes()
     job, before = _pin_seed(store)
     pipeline = raw.pipeline
     injected = [False]
@@ -906,6 +919,7 @@ def test_redis_status_pre_read_then_late_write_preserves_new_pin(monkeypatch):
     """An earlier set_status read cannot overwrite a committed pin."""
     raw = fakeredis.FakeRedis(decode_responses=True)
     store = RedisTracking(raw)
+    store.rebuild_indexes()
     job, before = _pin_seed(store)
     original_pipeline = raw.pipeline
     injected = [False]
@@ -1162,6 +1176,7 @@ def test_reissued_identical_looking_gate_rejects_stale_generation(repair_backend
 def test_redis_consume_refuses_durable_hold_and_retries_unrelated_watch_collision(monkeypatch):
     client = fakeredis.FakeRedis(decode_responses=True)
     tracking = RedisTracking(client)
+    tracking.rebuild_indexes()
     job, row = _gate_seed(tracking)
     client.set(f"submit_hold:{job.pk}", "synthetic")
     assert not tracking.consume_direct_form_gate(
@@ -1198,6 +1213,7 @@ def test_redis_consume_refuses_durable_hold_and_retries_unrelated_watch_collisio
 def test_redis_concurrent_answer_and_skip_have_exactly_one_winner(monkeypatch):
     client = fakeredis.FakeRedis(decode_responses=True)
     tracking = RedisTracking(client)
+    tracking.rebuild_indexes()
     job, row = _gate_seed(tracking)
     original_pipeline = client.pipeline
     results = []
@@ -1403,6 +1419,7 @@ def test_canonical_redis_independent_empty_hold_blocks_and_never_upserts():
     from core.storage.local import RedisTracking
 
     store = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    store.rebuild_indexes()
     job, observed = _canonical_seed(store)
     store.r.set(f"submit_hold:{job.pk}", "")
     assert not store.replace_noncanonical_jd_url(
@@ -1517,6 +1534,7 @@ def test_grant_replace_missing_row_returns_false(repair_backend):
 
 def test_redis_grant_replace_loses_to_a_write_between_read_and_commit():
     store = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    store.rebuild_indexes()
     pk = _grant_row(store, grants={"k": dict(_G_OLD)})
     original = store.r.pipeline
     fired = []

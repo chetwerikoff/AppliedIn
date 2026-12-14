@@ -69,6 +69,7 @@ def test_batch_retains_successes_and_stops_on_shared_outage(monkeypatch):
 
 def test_unavailable_reader_keeps_job_found_with_real_reason_and_never_tailors(monkeypatch):
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     pk = "example-co#job-1"
     from core.models import JobRecord
     assert tracking.put_new(JobRecord(company="example-co", job_id="job-1",
@@ -108,6 +109,7 @@ def test_missing_cli_and_empty_batch_do_not_break_with_gone_contract(monkeypatch
 
 def _synthetic_tracking():
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     pk = "example-co#job-1"
     from core.models import JobRecord
     assert tracking.put_new(JobRecord(company="example-co", job_id="job-1",
@@ -1452,6 +1454,7 @@ def test_unresolvable_settles_without_reader_outage_budget_or_cache(
 
     pk = "example-co#job-1"
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     assert tracking.put_new(JobRecord(
         company="example-co", job_id="job-1", ats="custom",
         title="Test role", jd_url="/jobs/job-1",
@@ -1536,6 +1539,7 @@ def test_positive_workday_html_and_prior_request_never_authorize_application(
 
     _source_watchlist(monkeypatch)
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     row = _original_row()
     pk = row["pk"]
     assert tracking.put_new(JobRecord(
@@ -1628,6 +1632,7 @@ def test_historical_relative_prior_request_cannot_enter_application_handoff(
     from tools import browser_apply
 
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     row = _original_row()
     pk = row["pk"]
     assert tracking.put_new(JobRecord(
@@ -1794,6 +1799,7 @@ def test_apply_role_transient_response_has_no_placeholder_then_valid_reentry(mon
     url = "https://jobs.ashbyhq.com/example-co/job-1"
     assert server._manual_role_identity(url)
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     stores = SimpleNamespace(tracking=tracking)
     monkeypatch.setattr(server, "make_stores", lambda *a, **kw: stores)
     monkeypatch.setattr(server, "get_settings", lambda: SimpleNamespace())
@@ -1968,6 +1974,7 @@ def test_named_browser_read_exhausts_persisted_budget_at_three(monkeypatch, fail
            if failure == "empty_workday" else "https://jobs.example.test/postings/42")
     pk = "example-co#42"
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     assert tracking.put_new(JobRecord(company="example-co", job_id="42",
                                       title="Test role", jd_url=url, jd_text=""))
     stores = SimpleNamespace(tracking=tracking)

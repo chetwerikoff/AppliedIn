@@ -23,6 +23,7 @@ def extension(monkeypatch):
     from tools import browser_apply, narrative
 
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     observed = {"map": [], "essays": []}
     facts = {"Full name": "Test User"}
 
@@ -149,6 +150,7 @@ def manual_posting_routes(monkeypatch):
                         lambda url, headers: (page, URL) if url == URL else None)
 
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     stores = SimpleNamespace(tracking=tracking)
     monkeypatch.setattr(server, "get_settings", lambda: SimpleNamespace(
         mode="local", config_dir="/synthetic", local_dir="/synthetic"))

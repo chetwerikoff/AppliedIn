@@ -1107,7 +1107,9 @@ def _per_call_extractor(monkeypatch):
     """The pre-#417 shape: a fresh extractor for every identity resolution."""
     import tldextract
 
-    monkeypatch.setattr(server, "_offline_tld_extract", lambda: tldextract.TLDExtract(
+    from core import tracking_identity
+
+    monkeypatch.setattr(tracking_identity, "_offline_tld_extract", lambda: tldextract.TLDExtract(
         suffix_list_urls=(), extra_suffixes=("test", "example")))
 
 

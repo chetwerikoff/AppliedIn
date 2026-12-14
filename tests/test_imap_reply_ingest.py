@@ -1232,3 +1232,51 @@ def test_owner_bounce_triage_disabled_without_provider_configuration(tmp_path):
             failed_recipient="test@example-co.com",
             permanent_status="5.1.1", owner_reviewed=True,
             provider_evidence_confirmed=True)
+
+
+def test_quota_ingests_without_model_and_retries_only_exact_records(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import litellm
+    from core import throttle, config, llm_access
+
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: now[0], monotonic=lambda: 100.0))
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    monkeypatch.setattr(config, "get_settings",
+                        lambda: SimpleNamespace(agent_model=lambda _: "chatgpt/gpt-5.4"))
+    monkeypatch.setattr(llm_access, "missing_access", lambda _: False)
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(True)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="interview_or_scheduling"))])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    throttle.note_quota({"error": {"type": "usage_limit_reached", "resets_in": 7200}})
+    messages = {
+        1: b"Message-ID: <exact@example-co.test>\r\nSubject: exact\r\n\r\n",
+        2: b"Subject: missing ID\r\n\r\n",
+        3: b"Message-ID: invalid\r\nSubject: invalid ID\r\n\r\n",
+        4: b"Message-ID: <changed@example-co.test>\r\nSubject: changed\r\n\r\n",
+        5: b"Subject: Application security code: 123456\r\n\r\n",
+    }
+    classifier = reply_ingest._production_classifier
+    settings, inserted = run_fake_ingest(tmp_path, monkeypatch,
+        FakeClient("80", messages, messages), classifier=classifier)
+    assert inserted == 5 and not calls
+    assert sorted(r["label"] for r in reply_ingest.read_records(settings)) == [
+        "other", "unclassified", "unclassified", "unclassified", "unclassified"]
+    now[0] += 7199
+    _, inserted = run_fake_ingest(tmp_path, monkeypatch,
+        FakeClient("80", messages, messages), classifier=classifier)
+    assert inserted == 0 and not calls
+    now[0] += 1
+    changed = dict(messages)
+    changed[4] = b"Message-ID: <different@example-co.test>\r\nSubject: changed\r\n\r\n"
+    _, inserted = run_fake_ingest(tmp_path, monkeypatch,
+        FakeClient("80", changed, changed), classifier=classifier)
+    assert inserted == 0 and calls == [True]
+    assert sorted(r["label"] for r in reply_ingest.read_records(settings)) == [
+        "interview_or_scheduling", "other", "unclassified", "unclassified", "unclassified"]

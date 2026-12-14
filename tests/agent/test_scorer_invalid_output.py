@@ -895,3 +895,71 @@ def test_local_scorer_fault_is_not_model_deferral(harness, monkeypatch):
         _run(harness)
     assert harness.stores.tracking.row["status"] == "error"
     assert not harness.stores.tracking.row.get("scorer_retry_at")
+
+
+def test_quota_defers_to_provider_reset_and_blocks_new_admission(harness, monkeypatch):
+    from core import throttle
+
+    h = harness
+    clock = [NOW]
+    monkeypatch.setattr(R, "_utc_now", lambda: clock[0])
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: clock[0].timestamp(), monotonic=lambda: 100.0))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    original = _OfflineModel._provider_responses
+
+    async def provider(self, llm_request, stream=False):
+        if not self.requests:
+            outcome = throttle.note_quota({"error": {
+                "type": "usage_limit_reached", "resets_in": 7200}})
+            self.scripted = [outcome]
+        async for response in original(self, llm_request, stream):
+            yield response
+
+    monkeypatch.setattr(_OfflineModel, "_provider_responses", provider)
+    released = []
+    monkeypatch.setattr(R, "_release", lambda *a: released.append(True))
+    h.stores.tracking.row.update(attempts=0, jd_read_attempts=0)
+    result = _run(h)
+    row = h.stores.tracking.row
+    reset = NOW + timedelta(hours=2)
+    assert result["result"] == "deferred" and result["reason"] == "usage_limit_reached"
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
+    assert row["status"] == "found" and row["match_score"] is None
+    assert row["attempts"] == row["jd_read_attempts"] == 0
+    assert not row.get("resume_s3_key") and not h.saved and not h.next.observed
+    assert released == [True]
+    for when in (NOW + timedelta(minutes=31), reset - timedelta(seconds=1)):
+        clock[0] = when
+        assert not R._reader_eligible(row)
+        assert not R._reader_eligible({"pk": "example-co#new", "status": "found"})
+        assert _run(h)["result"] == "already_done"
+        assert len(h.fake.requests) == 1
+    clock[0] = reset
+    assert R._reader_eligible(row)
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    _run(h)
+    assert len(h.fake.requests) == 2 and h.next.observed == [8]
+
+
+def test_tailor_quota_uses_latest_preparation_witness(harness):
+    from core import throttle
+    from google.adk.agents import LlmAgent
+    from unittest.mock import patch
+
+    h = harness
+    reset = NOW + timedelta(hours=2)
+    graph = G.review_agent if h.prep else G.root_agent
+    model = _OfflineModel(model="offline-tailor",
+                          scripted=[throttle.QuotaUnavailable(reset.timestamp())])
+    stage = LlmAgent(name="tailor", model=model, instruction="Synthetic tailoring.")
+    stage.parent_agent = graph
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+    with patch.object(graph, "sub_agents", [graph.sub_agents[0], stage]):
+        result = _run(h)
+    assert result["reason"] == "usage_limit_reached"
+    row = h.stores.tracking.row
+    assert row["status"] == "found" and row["match_score"] is None
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
+    assert not row.get("resume_s3_key") and not h.saved

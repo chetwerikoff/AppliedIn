@@ -213,3 +213,41 @@ async def test_async_quota_error_does_not_dispatch_again(quota_adapter):
     with pytest.raises(throttle.QuotaUnavailable) as caught:
         await litellm.acompletion(**_KWARGS)
     quota_adapter(caught.value)
+
+
+def test_quota_episode_extension_and_short_cooldown(monkeypatch, caplog):
+    clock = [100.0, 1_800_000_000.0]
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], time=lambda: clock[1]))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    assert throttle.note_rate_limit() == 4
+    assert throttle.note_rate_limit() == 8
+    for _ in range(5):
+        throttle.note_rate_limit()
+    assert throttle.state()["current_penalty"] == 60
+    payload = {"error": {"type": _KIND, "resets_in": 7200, "message": _SENTINEL}}
+    first = throttle.note_quota(payload)
+    clock[1] += 10
+    assert throttle.note_quota({"error": {"type": _KIND,
+        "resets_at": first.deadline.timestamp()}}).deadline == first.deadline
+    throttle.note_rate_limit()
+    assert throttle.quota_error().deadline == first.deadline
+    later = throttle.note_quota({"error": {"type": _KIND,
+        "resets_at": first.deadline.timestamp() + 60}})
+    assert later.deadline > first.deadline
+    assert sum("model quota exhausted:" in rec.message for rec in caplog.records) == 1
+    assert _SENTINEL not in caplog.text
+    clock[0] += 7260
+    clock[1] = later.deadline.timestamp()
+    assert throttle.state()["kind"] is None
+    assert throttle.note_rate_limit() == 4
+    throttle.note_quota(payload)
+    assert sum("model quota exhausted:" in rec.message for rec in caplog.records) == 2
+
+
+@pytest.mark.parametrize("reset", [None, True, -1, 0, float("inf"), float("nan"), "7200"])
+def test_invalid_relative_reset_never_creates_long_quota(monkeypatch, reset):
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    assert throttle.note_quota({"error": {"type": _KIND, "resets_in": reset}}) is None
+    assert throttle.quota_error() is None

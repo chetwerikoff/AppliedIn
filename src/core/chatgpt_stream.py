@@ -224,12 +224,125 @@ async def _async_request_gate(request):
             raise _QuotaStop(exc) from None
 
 
+_RESPONSE_QUOTA = "appliedin.quota_outcome"
+
+
+def _observe_response_quota(response, payload):
+    # One response is one failure identity. A duplicate hook delivery cannot
+    # convert its relative reset again, even after the original episode expired.
+    previous = response.extensions.get(_RESPONSE_QUOTA)
+    if previous is not None:
+        return throttle.quota_error() or previous
+    outcome = throttle.note_quota(payload)
+    if outcome is not None:
+        response.extensions[_RESPONSE_QUOTA] = outcome
+    return outcome
+
+
+def _observe_sse_frame(response, decoder, frame):
+    # Observe the same complete decoded SSE events the pinned Responses
+    # iterator would consume, before it transforms/logs response.failed/error.
+    for event in decoder.iter_bytes(iter((frame,))):
+        try:
+            data = json.loads(event.data)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        kind = data.get("type")
+        if kind == "response.failed":
+            data = data.get("response")
+        elif kind != "error":
+            continue
+        outcome = _observe_response_quota(response, data)
+        if outcome is not None:
+            return outcome
+    return None
+
+
+def _observe_stream(response, *, asynchronous):
+    # HTTPX response hooks can modify each response. Wrap only this response's
+    # decoded byte iterator, not any third-party class/module or global retry
+    # policy. LiteLLM 1.92's Responses iterator uses OpenAI's SSEDecoder on
+    # iter_bytes()/aiter_bytes(); use the same pinned framing/decoder to keep
+    # compression, event boundaries and non-quota payloads unchanged.
+    from openai._streaming import SSEDecoder
+
+    if asynchronous:
+        original = response.aiter_bytes
+
+        async def aiter_bytes(*args, **kwargs):
+            decoder = SSEDecoder()
+            async for frame in decoder._aiter_chunks(original(*args, **kwargs)):
+                outcome = _observe_sse_frame(response, decoder, frame)
+                if outcome is not None:
+                    await response.aclose()
+                    raise _QuotaStop(outcome) from None
+                yield frame
+
+        response.aiter_bytes = aiter_bytes
+    else:
+        original = response.iter_bytes
+
+        def iter_bytes(*args, **kwargs):
+            decoder = SSEDecoder()
+            for frame in decoder._iter_chunks(original(*args, **kwargs)):
+                outcome = _observe_sse_frame(response, decoder, frame)
+                if outcome is not None:
+                    response.close()
+                    raise _QuotaStop(outcome) from None
+                yield frame
+
+        response.iter_bytes = iter_bytes
+
+
+class _QuotaStream:
+    """Leave explicit streams lazy; translate the private unwind at iteration."""
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._stream)
+        except _QuotaStop as exc:
+            raise exc.outcome from None
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return await self._stream.__anext__()
+        except _QuotaStop as exc:
+            raise exc.outcome from None
+
+
+def _explicit_stream(result, args, kwargs, nested):
+    if (not nested and _chatgpt_model(args, kwargs) is not None
+            and kwargs.get("stream") is True
+            and (hasattr(result, "__next__") or hasattr(result, "__anext__"))):
+        return _QuotaStream(result)
+    return result
+
+
 def _response_quota(response):
-    if not _IN_COMPLETION.get() or response.status_code != 429:
+    if not _IN_COMPLETION.get():
+        return
+    if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
+        _observe_stream(response, asynchronous=False)
+        return
+    if response.status_code != 429:
         return
     try:
         response.read()
-        outcome = throttle.note_quota(response.json())
+        outcome = _observe_response_quota(response, response.json())
     except (ValueError, RuntimeError):
         return
     if outcome is not None:
@@ -238,11 +351,16 @@ def _response_quota(response):
 
 
 async def _async_response_quota(response):
-    if not _IN_COMPLETION.get() or response.status_code != 429:
+    if not _IN_COMPLETION.get():
+        return
+    if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
+        _observe_stream(response, asynchronous=True)
+        return
+    if response.status_code != 429:
         return
     try:
         await response.aread()
-        outcome = throttle.note_quota(response.json())
+        outcome = _observe_response_quota(response, response.json())
     except (ValueError, RuntimeError):
         return
     if outcome is not None:
@@ -297,7 +415,7 @@ def _wrap_completion(original: Any) -> Any:
                 throttle.wait()
                 _prepare_attempt_hooks(args, kwargs, asynchronous=False)
             if not _chatgpt_nonstream(args, kwargs):
-                return original(*args, **kwargs)
+                return _explicit_stream(original(*args, **kwargs), args, kwargs, nested)
             forwarded = dict(kwargs)
             forwarded["stream"] = True
             stream = original(*args, **forwarded)
@@ -326,7 +444,7 @@ def _wrap_acompletion(original: Any) -> Any:
                 await throttle.wait_async()
                 _prepare_attempt_hooks(args, kwargs, asynchronous=True)
             if not _chatgpt_nonstream(args, kwargs):
-                return await original(*args, **kwargs)
+                return _explicit_stream(await original(*args, **kwargs), args, kwargs, nested)
             forwarded = dict(kwargs)
             forwarded["stream"] = True
             stream = await original(*args, **forwarded)

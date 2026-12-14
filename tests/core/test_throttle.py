@@ -232,7 +232,10 @@ async def test_async_quota_error_does_not_dispatch_again(quota_adapter):
 
 
 def test_quota_episode_extension_and_short_cooldown(monkeypatch, caplog):
-    monkeypatch.setattr(throttle.log, "propagate", True)
+    # The project logger owns its handler. Capture here, without propagating
+    # through pytest/ancestor handlers that can record the same event twice.
+    monkeypatch.setattr(throttle.log, "handlers", [caplog.handler])
+    monkeypatch.setattr(throttle.log, "propagate", False)
     clock = [100.0, 1_800_000_000.0]
     monkeypatch.setattr(throttle, "time", SimpleNamespace(
         monotonic=lambda: clock[0], time=lambda: clock[1]))

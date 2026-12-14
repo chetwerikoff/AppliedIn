@@ -71,7 +71,7 @@ def quota_adapter(monkeypatch, tmp_path):
         SimpleNamespace(monotonic=lambda: now[0],
                         time=lambda: 1_800_000_000 + now[0] - 100, sleep=sleep),
     )
-    for name in ("_resume_at", "_cooldown", "_last_limit"):
+    for name in ("_resume_at", "_cooldown", "_last_limit", "_quota_until"):
         monkeypatch.setattr(throttle, name, 0.0)
     sync_retry_init = tenacity.Retrying.__init__
     async_retry_init = tenacity.AsyncRetrying.__init__
@@ -84,6 +84,8 @@ def quota_adapter(monkeypatch, tmp_path):
         kwargs["sleep"] = async_sleep
         async_retry_init(self, *args, **kwargs)
 
+    # The async shared brake also uses the synthetic clock.
+    monkeypatch.setattr(throttle.asyncio, "sleep", async_sleep)
     monkeypatch.setattr(tenacity.Retrying, "__init__", retry_init)
     monkeypatch.setattr(tenacity.AsyncRetrying, "__init__", async_retry)
     monkeypatch.setattr(litellm, "num_retries", 4)
@@ -111,6 +113,14 @@ def quota_adapter(monkeypatch, tmp_path):
             _has_reset(getattr(exc, "body", None)),
             _KIND in str(exc) and str(_RESET_SECONDS) in str(exc),
         ))
+
+    observe_quota = throttle.note_quota
+
+    def probe_quota(payload):
+        trace.append(("HTTP response hook", _has_reset(payload)))
+        return observe_quota(payload)
+
+    monkeypatch.setattr(throttle, "note_quota", probe_quota)
 
     class Probe(CustomLogger):
         def log_failure_event(self, kwargs, response_obj, start_time, end_time):
@@ -176,11 +186,13 @@ def quota_adapter(monkeypatch, tmp_path):
         assert (
             len(dispatches) == 1
             and ("provider dispatch", 1, True) in trace
-            and any(entry[0].endswith("HTTP handler") and any(entry[2:])
-                    for entry in trace)
+            and ("HTTP response hook", True) in trace
             and all(wait < _RESET_SECONDS for wait in waits)
             and safe
-            and _KIND in str(exc)
+            and isinstance(exc, throttle.QuotaUnavailable)
+            and exc.kind == _KIND
+            and exc.deadline.timestamp() == 1_800_000_000 + _RESET_SECONDS
+            and throttle.state()["limited_until"] == exc.limited_until
         ), (f"dispatches={len(dispatches)} waits={waits} sanitized={safe} "
             f"trace={trace}")
 
@@ -192,12 +204,12 @@ def quota_adapter(monkeypatch, tmp_path):
 
 
 def test_sync_quota_error_does_not_dispatch_again(quota_adapter):
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
         litellm.completion(**_KWARGS)
     quota_adapter(caught.value)
 
 
 async def test_async_quota_error_does_not_dispatch_again(quota_adapter):
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
         await litellm.acompletion(**_KWARGS)
     quota_adapter(caught.value)

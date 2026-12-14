@@ -13,10 +13,13 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+
+from . import throttle
 
 _MARKER = "_appliedin_chatgpt_stream"
 _ORIGINAL = "_appliedin_original"
@@ -188,18 +191,126 @@ def _assemble(chunks: list, messages: Any) -> Any:
     return litellm.stream_chunk_builder(chunks, messages=messages)
 
 
+# LiteLLM 1.92's Responses adapter maps HTTP 429 into RateLimitError and
+# retries inside its completion decorators. Its failure callbacks have already
+# lost the structured reset. HTTPX's supported request/response event hooks
+# run on the actual cached adapter client, before status mapping and retry.
+# A private unwind signal crosses those Exception-catching decorators without
+# being mapped or retried; it becomes a normal local error at our outer wrapper.
+# Never install a replacement handler or modify LiteLLM's retry configuration.
+_IN_COMPLETION = ContextVar("appliedin_completion_boundary", default=False)
+_HOOK_LOCK = threading.Lock()
+
+
+class _QuotaStop(BaseException):
+    def __init__(self, outcome: throttle.QuotaUnavailable):
+        self.outcome = outcome
+        super().__init__(str(outcome))
+
+
+def _request_gate(request):
+    if _IN_COMPLETION.get():
+        try:
+            throttle.wait()
+        except throttle.QuotaUnavailable as exc:
+            raise _QuotaStop(exc) from None
+
+
+async def _async_request_gate(request):
+    if _IN_COMPLETION.get():
+        try:
+            await throttle.wait_async()
+        except throttle.QuotaUnavailable as exc:
+            raise _QuotaStop(exc) from None
+
+
+def _response_quota(response):
+    if not _IN_COMPLETION.get() or response.status_code != 429:
+        return
+    try:
+        response.read()
+        outcome = throttle.note_quota(response.json())
+    except (ValueError, RuntimeError):
+        return
+    if outcome is not None:
+        response.close()
+        raise _QuotaStop(outcome)
+
+
+async def _async_response_quota(response):
+    if not _IN_COMPLETION.get() or response.status_code != 429:
+        return
+    try:
+        await response.aread()
+        outcome = throttle.note_quota(response.json())
+    except (ValueError, RuntimeError):
+        return
+    if outcome is not None:
+        await response.aclose()
+        raise _QuotaStop(outcome)
+
+
+def _register_hooks(handler, *, asynchronous):
+    request_hook, response_hook = (
+        (_async_request_gate, _async_response_quota) if asynchronous
+        else (_request_gate, _response_quota)
+    )
+    with _HOOK_LOCK:
+        hooks = handler.client.event_hooks
+        for name, hook in (("request", request_hook), ("response", response_hook)):
+            if hook not in hooks[name]:
+                hooks[name].append(hook)
+        if asynchronous:
+            # The adapter's connection-error retry creates a fresh client
+            # from this mapping. It must inherit the same dispatch gate.
+            handler.event_hooks = hooks
+
+
+def _prepare_attempt_hooks(args, kwargs, *, asynchronous):
+    if _chatgpt_model(args, kwargs) is None:
+        return
+    from litellm import LlmProviders
+    from litellm.llms.custom_httpx import llm_http_handler as adapter
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    params = {"ssl_verify": kwargs.get("ssl_verify")}
+    if asynchronous:
+        # The pinned async completion-to-Responses bridge does not forward
+        # its explicit client parameter; the adapter selects this cache key.
+        handler = adapter.get_async_httpx_client(
+            llm_provider=LlmProviders("chatgpt"), params=params,
+            shared_session=kwargs.get("shared_session"),
+        )
+    else:
+        handler = kwargs.get("client")
+        if not isinstance(handler, HTTPHandler):
+            handler = adapter._get_httpx_client(params=params)
+    _register_hooks(handler, asynchronous=asynchronous)
+
+
 def _wrap_completion(original: Any) -> Any:
     def completion(*args: Any, **kwargs: Any) -> Any:
+        nested = _IN_COMPLETION.get()
+        token = _IN_COMPLETION.set(True)
         try:
+            if not nested:
+                throttle.wait()
+                _prepare_attempt_hooks(args, kwargs, asynchronous=False)
             if not _chatgpt_nonstream(args, kwargs):
                 return original(*args, **kwargs)
             forwarded = dict(kwargs)
             forwarded["stream"] = True
             stream = original(*args, **forwarded)
             return _assemble(_collect_sync(stream), _messages(args, kwargs))
+        except _QuotaStop as exc:
+            if nested:
+                raise
+            raise exc.outcome from None
         except Exception as exc:
             _sanitize_auth_failure(exc, args, kwargs)
             raise
+        finally:
+            _IN_COMPLETION.reset(token)
 
     completion.__name__ = "completion"
     completion.__doc__ = original.__doc__
@@ -208,16 +319,27 @@ def _wrap_completion(original: Any) -> Any:
 
 def _wrap_acompletion(original: Any) -> Any:
     async def acompletion(*args: Any, **kwargs: Any) -> Any:
+        nested = _IN_COMPLETION.get()
+        token = _IN_COMPLETION.set(True)
         try:
+            if not nested:
+                await throttle.wait_async()
+                _prepare_attempt_hooks(args, kwargs, asynchronous=True)
             if not _chatgpt_nonstream(args, kwargs):
                 return await original(*args, **kwargs)
             forwarded = dict(kwargs)
             forwarded["stream"] = True
             stream = await original(*args, **forwarded)
             return _assemble(await _collect_async(stream), _messages(args, kwargs))
+        except _QuotaStop as exc:
+            if nested:
+                raise
+            raise exc.outcome from None
         except Exception as exc:
             _sanitize_auth_failure(exc, args, kwargs)
             raise
+        finally:
+            _IN_COMPLETION.reset(token)
 
     acompletion.__name__ = "acompletion"
     acompletion.__doc__ = original.__doc__

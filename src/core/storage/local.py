@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import re
 from redis.exceptions import WatchError
-from datetime import UTC
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
 from ..ids import is_internal_pk, normalize_label, strip_label_decoration
 from ..models import AnswerScope, JobRecord, Status
+from ..tracking_identity import candidate_buckets, row_buckets
 from .base import (
     AbstractAnswerBank,
     AbstractArtifactStore,
@@ -35,6 +36,32 @@ from .base import (
 # Full-store walk paging (RedisTracking.all).
 _ALL_SCAN_COUNT = 1000
 _ALL_MGET_BATCH = 500
+_INDEX_PREFIX = "tracking:index:v1:"
+_INDEX_READY = _INDEX_PREFIX + "ready"
+_INDEX_STATUSES = _INDEX_PREFIX + "statuses"
+_INDEX_SUBMITTED = _INDEX_PREFIX + "submitted"
+_SUBMITTED = ("applied", "applied_manual")
+
+
+class TrackingIndexUnavailable(RuntimeError):
+    """The derived tracking view is not safe to use yet."""
+
+
+def _submitted_stamp(pk: str, row: dict) -> float | None:
+    if is_internal_pk(pk) or row.get("status") not in _SUBMITTED:
+        return None
+    stamp = row.get("applied_at")
+    if isinstance(stamp, datetime):
+        stamp = str(stamp)  # Matches the row JSON's default=str serialization.
+    if not isinstance(stamp, str) or not stamp.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            return parsed.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return None
 
 class FileArtifactStore(AbstractArtifactStore):
     """S3 ArtifactStore analogue, backed by a directory tree."""
@@ -79,22 +106,63 @@ class RedisTracking(AbstractTracking):
         raw = self.r.get(f"app:{pk}")
         return json.loads(raw) if raw else None
 
+    @staticmethod
+    def _ready(value) -> bool:
+        return value in ("ready", b"ready")
+
+    def _watch_write(self, pipe, *keys) -> None:
+        # A rebuild invalidates readiness before walking rows. A writer that
+        # observed the previous state cannot commit across that boundary.
+        pipe.watch(_INDEX_READY, *keys)
+        if pipe.get(_INDEX_READY) in ("building", b"building"):
+            raise TrackingIndexUnavailable("Tracking rebuild in progress; retry after initialization")
+
+    def _queue_hot_indexes(self, pipe, pk: str, old: dict, row: dict) -> None:
+        # This projection is queued in the SAME MULTI as its authoritative row.
+        # Do not filter identity witnesses by their mutable status or stored PK.
+        before, after = row_buckets(old), row_buckets(row)
+        for key in before - after:
+            pipe.srem(key, pk)
+        for key in after - before:
+            pipe.sadd(key, pk)
+        if not is_internal_pk(pk):
+            status = row.get("status")
+            if status:
+                pipe.sadd(_INDEX_STATUSES, status)
+            previous_stamp = _submitted_stamp(pk, old)
+            stamp = _submitted_stamp(pk, row)
+            if stamp != previous_stamp:
+                if stamp is None:
+                    pipe.zrem(_INDEX_SUBMITTED, pk)
+                else:
+                    pipe.zadd(_INDEX_SUBMITTED, {pk: stamp})
+
     def _write(self, pk: str, row: dict, prev_status: str | None) -> None:
-        pipe = self.r.pipeline()
-        pipe.set(f"app:{pk}", json.dumps(row, default=str))
-        status = row.get("status")
-        # The status sets are an index of JOBS. Bookkeeping rows (watermarks, run
-        # markers) carry a status too, and letting them in meant any count taken
-        # from the sets was wrong by however many of them existed. Keeping them out
-        # here is what lets /stats count with SCARD instead of reading every row.
-        is_job = not is_internal_pk(pk)
-        if prev_status and prev_status != status:
-            pipe.srem(f"status:{prev_status}", pk)
-        if status and is_job:
-            pipe.sadd(f"status:{status}", pk)
-        if row.get("jd_hash"):
-            pipe.hset("jdhash", row["jd_hash"], pk)
-        pipe.execute()
+        # Legacy unconditional helper still maintains derived membership from
+        # the actual old row, not a potentially stale caller status.
+        key = f"app:{pk}"
+        for _ in range(16):
+            try:
+                with self.r.pipeline() as pipe:
+                    self._watch_write(pipe, key)
+                    raw = pipe.get(key)
+                    old = json.loads(raw) if raw is not None else {}
+                    previous = old.get("status") if raw is not None else prev_status
+                    pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, old, row)
+                    pipe.set(key, json.dumps(row, default=str))
+                    status = row.get("status")
+                    if previous and previous != status:
+                        pipe.srem(f"status:{previous}", pk)
+                    if status and not is_internal_pk(pk):
+                        pipe.sadd(f"status:{status}", pk)
+                    if row.get("jd_hash"):
+                        pipe.hset("jdhash", row["jd_hash"], pk)
+                    pipe.execute()
+                    return
+            except WatchError:
+                continue
+        raise RuntimeError("Tracking write exhausted Redis WATCH contention")
 
     def put_new(self, job: JobRecord, *, status: Status = Status.FOUND) -> bool:
         # Build the full identity first; no temporary placeholder or row-only
@@ -125,10 +193,11 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key)
+                    self._watch_write(pipe, key)
                     if pipe.get(key) is not None:
                         return False
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, job.pk, {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if not is_internal_pk(job.pk):
                         pipe.sadd(f"status:{status.value}", job.pk)
@@ -155,7 +224,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key)
+                    self._watch_write(pipe, key)
                     raw = pipe.get(key)
                     # Preserve the pre-guard status-only upsert for legacy
                     # bookkeeping rows. A missing row has no JD or guard to
@@ -169,6 +238,7 @@ class RedisTracking(AbstractTracking):
                         row["applied_at"] = datetime.now(timezone.utc).isoformat()
                     row.update(attrs)
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if prev and prev != row.get("status"):
                         pipe.srem(f"status:{prev}", pk)
@@ -194,7 +264,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold)
+                    self._watch_write(pipe, key, hold)
                     raw = pipe.get(key)
                     if not raw:
                         pipe.unwatch()
@@ -217,6 +287,7 @@ class RedisTracking(AbstractTracking):
                     prev_status = current.get("status")
                     current.update(patch)
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, current)
                     pipe.set(key, json.dumps(current, default=str))
                     if current.get("status") != prev_status and not is_internal_pk(pk):
                         if prev_status:
@@ -246,7 +317,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key)
+                    self._watch_write(pipe, key)
                     raw = pipe.get(key)
                     if raw is None:
                         pipe.unwatch()
@@ -268,6 +339,7 @@ class RedisTracking(AbstractTracking):
                         from datetime import datetime
                         row["tailored_at"] = datetime.now(UTC).isoformat()
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if not is_internal_pk(pk):
                         if previous and previous != status:
@@ -289,7 +361,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold)
+                    self._watch_write(pipe, key, hold)
                     raw = pipe.get(key)
                     if raw is None or pipe.get(hold) is not None:
                         pipe.unwatch()
@@ -301,6 +373,7 @@ class RedisTracking(AbstractTracking):
                         return False
                     row["human_approved_answers"] = merged
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     pipe.execute()
                     return True
@@ -322,7 +395,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold)
+                    self._watch_write(pipe, key, hold)
                     raw = pipe.get(key)
                     if raw is None or pipe.get(hold) is not None:
                         pipe.unwatch()
@@ -339,6 +412,7 @@ class RedisTracking(AbstractTracking):
                         from datetime import datetime
                         row["tailored_at"] = datetime.now(UTC).isoformat()
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if not is_internal_pk(pk):
                         if previous and previous != row["status"]:
@@ -364,7 +438,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold_key)
+                    self._watch_write(pipe, key, hold_key)
                     raw = pipe.get(key)
                     # Even an empty/corrupt hold value is not evidence of absence.
                     hold = pipe.get(hold_key)
@@ -385,6 +459,7 @@ class RedisTracking(AbstractTracking):
                     if previous == Status.ERROR.value:
                         row.pop("fail_kind")  # guaranteed exhausted by the guard
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if not is_internal_pk(pk):
                         if previous != Status.FOUND.value:
@@ -407,7 +482,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold_key)
+                    self._watch_write(pipe, key, hold_key)
                     raw, hold = pipe.get(key), pipe.get(hold_key)
                     if raw is None or hold is not None:
                         pipe.unwatch()
@@ -423,6 +498,7 @@ class RedisTracking(AbstractTracking):
                     for field in removes:
                         row.pop(field, None)
                     pipe.multi()
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, row)
                     pipe.set(key, json.dumps(row, default=str))
                     if previous != "found" and not is_internal_pk(pk):
                         pipe.srem(f"status:{previous}", pk)
@@ -443,7 +519,7 @@ class RedisTracking(AbstractTracking):
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold_key)
+                    self._watch_write(pipe, key, hold_key)
                     raw = pipe.get(key)
                     hold = pipe.get(hold_key)
                     if raw is None or hold is not None:
@@ -457,6 +533,7 @@ class RedisTracking(AbstractTracking):
                     current["greenhouse_board"] = board
                     pipe.multi()
                     # Preserve status, every history field and all index keys.
+                    self._queue_hot_indexes(pipe, pk, json.loads(raw) if raw is not None else {}, current)
                     pipe.set(key, json.dumps(current, default=str))
                     pipe.execute()
                     return True
@@ -474,24 +551,105 @@ class RedisTracking(AbstractTracking):
     def find_by_jd_hash(self, jd_hash: str) -> str | None:
         return self.r.hget("jdhash", jd_hash)
 
-    def status_counts(self) -> dict[str, int]:
-        """How many jobs sit at each status, without reading a single row.
+    def rebuild_indexes(self) -> None:
+        """Offline maintenance: stop all daemon/API/board writers and readers.
 
-        The obvious version walked every row: scan_iter over app:* plus a GET each,
-        which at 1737 rows took 34 SECONDS. The dashboard polls this every three
-        seconds, so the board spent its whole life waiting on a count and every
-        click felt dead. The status sets are already maintained on write, so the
-        same answer is a handful of SCARDs.
+        From the upgraded checkout invoke
+        core.stores.make_stores().tracking.rebuild_indexes() in local mode.
+        Retry this same procedure after interruption or rollback/re-upgrade,
+        with old writers stopped; never trust indexes left by older code.
+        The building marker refuses participating writes and indexed reads.
+        Direct legacy writers must be stopped for the entire operation.
         """
-        counts: dict[str, int] = {}
-        pipe = self.r.pipeline()
-        keys = list(self.r.scan_iter("status:*"))
-        for k in keys:
-            pipe.scard(k)
-        for k, n in zip(keys, pipe.execute()):
-            if n:
-                counts[str(k).split(":", 1)[1]] = int(n)
-        return counts
+        self.r.set(_INDEX_READY, "building")
+        # Only derived indexes are replaced; app rows and history are untouched.
+        for pattern in (_INDEX_PREFIX + "*", "status:*"):
+            keys = [key for key in self.r.scan_iter(pattern)
+                    if key not in (_INDEX_READY, _INDEX_READY.encode())]
+            for start in range(0, len(keys), _ALL_MGET_BATCH):
+                self.r.delete(*keys[start:start + _ALL_MGET_BATCH])
+        keys = list(self.r.scan_iter("app:*", count=_ALL_SCAN_COUNT))
+        for start in range(0, len(keys), _ALL_MGET_BATCH):
+            batch = keys[start:start + _ALL_MGET_BATCH]
+            values = self.r.mget(batch)
+            with self.r.pipeline() as pipe:
+                for key, raw in zip(batch, values):
+                    if raw is None:
+                        raise TrackingIndexUnavailable("Row disappeared during quiescent rebuild")
+                    pk = (key.decode() if isinstance(key, bytes) else key)[4:]
+                    row = json.loads(raw)
+                    if not isinstance(row, dict):
+                        raise TrackingIndexUnavailable("Invalid tracking row during rebuild")
+                    self._queue_hot_indexes(pipe, pk, {}, row)
+                    status = row.get("status")
+                    if status and not is_internal_pk(pk):
+                        pipe.sadd(f"status:{status}", pk)
+                pipe.execute()
+        self.r.set(_INDEX_READY, "ready")
+
+    def manual_candidates(self, identity: dict, *, greenhouse_record: dict | None = None) -> list[dict]:
+        """Read all candidate rows by actual Redis storage key, never stored PK."""
+        keys = sorted(candidate_buckets(identity, greenhouse_record))
+        for _ in range(16):
+            try:
+                with self.r.pipeline() as pipe:
+                    pipe.watch(_INDEX_READY, *keys)
+                    if not self._ready(pipe.get(_INDEX_READY)):
+                        raise TrackingIndexUnavailable("Initialize tracking indexes before intake")
+                    members = pipe.sunion(keys)
+                    row_keys = ["app:" + (pk.decode() if isinstance(pk, bytes) else pk)
+                                for pk in sorted(members)]
+                    if row_keys:
+                        pipe.watch(*row_keys)
+                        raw_rows = pipe.mget(row_keys)
+                        if any(raw is None for raw in raw_rows):
+                            raise TrackingIndexUnavailable("Indexed tracking row missing; rebuild indexes")
+                        rows = [json.loads(raw) for raw in raw_rows]
+                        if any(not isinstance(row, dict) for row in rows):
+                            raise TrackingIndexUnavailable("Invalid indexed tracking row; rebuild indexes")
+                    else:
+                        rows = []
+                    pipe.multi()
+                    pipe.get(_INDEX_READY)
+                    pipe.execute()
+                    return rows
+            except WatchError:
+                continue
+        raise TrackingIndexUnavailable("Tracking candidates changed concurrently; retry")
+
+    def status_counts(self) -> dict[str, int]:
+        """Count current jobs via keyed status cardinalities, including legacy statuses."""
+        for _ in range(16):
+            try:
+                with self.r.pipeline() as pipe:
+                    pipe.watch(_INDEX_READY, _INDEX_STATUSES)
+                    if not self._ready(pipe.get(_INDEX_READY)):
+                        raise TrackingIndexUnavailable("Initialize tracking indexes before stats")
+                    # Known statuses also cover the existing direct submit-review
+                    # writer, which already moves memberships in these sets.
+                    statuses = sorted({status.value for status in Status} | {
+                        v.decode() if isinstance(v, bytes) else v
+                        for v in pipe.smembers(_INDEX_STATUSES)})
+                    pipe.multi()
+                    for status in statuses:
+                        pipe.scard(f"status:{status}")
+                    return {status: int(n) for status, n in zip(statuses, pipe.execute()) if n}
+            except WatchError:
+                continue
+        raise TrackingIndexUnavailable("Tracking statuses changed concurrently; retry")
+
+    def submitted_today(self, day: date) -> int:
+        # Naive local midnight conversion uses the host timezone rules for EACH
+        # endpoint (a DST day need not have 24 hours). Scores are UTC instants.
+        lower = datetime.combine(day, time.min).timestamp()
+        upper = datetime.combine(day + timedelta(days=1), time.min).timestamp()
+        with self.r.pipeline() as pipe:
+            pipe.get(_INDEX_READY)
+            pipe.zcount(_INDEX_SUBMITTED, lower, f"({upper}")
+            ready, count = pipe.execute()
+        if not self._ready(ready):
+            raise TrackingIndexUnavailable("Initialize tracking indexes before stats")
+        return int(count)
 
     def query_status(self, status: Status) -> list[dict]:
         val = status.value if hasattr(status, "value") else status

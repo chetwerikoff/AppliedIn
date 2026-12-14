@@ -230,13 +230,14 @@ _RESPONSE_QUOTA = "appliedin.quota_outcome"
 def _observe_response_quota(response, payload):
     # One response is one failure identity. A duplicate hook delivery cannot
     # convert its relative reset again, even after the original episode expired.
-    previous = response.extensions.get(_RESPONSE_QUOTA)
-    if previous is not None:
-        return throttle.quota_error() or previous
-    outcome = throttle.note_quota(payload)
-    if outcome is not None:
-        response.extensions[_RESPONSE_QUOTA] = outcome
-    return outcome
+    with _HOOK_LOCK:
+        previous = response.extensions.get(_RESPONSE_QUOTA)
+        if previous is not None:
+            return throttle.quota_error() or previous
+        outcome = throttle.note_quota(payload)
+        if outcome is not None:
+            response.extensions[_RESPONSE_QUOTA] = outcome
+        return outcome
 
 
 def _observe_sse_frame(response, decoder, frame):

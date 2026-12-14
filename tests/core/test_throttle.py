@@ -232,6 +232,7 @@ async def test_async_quota_error_does_not_dispatch_again(quota_adapter):
 
 
 def test_quota_episode_extension_and_short_cooldown(monkeypatch, caplog):
+    monkeypatch.setattr(throttle.log, "propagate", True)
     clock = [100.0, 1_800_000_000.0]
     monkeypatch.setattr(throttle, "time", SimpleNamespace(
         monotonic=lambda: clock[0], time=lambda: clock[1]))
@@ -351,3 +352,27 @@ def test_short_waiter_stops_when_other_lane_observes_quota(monkeypatch):
     with pytest.raises(throttle.QuotaUnavailable):
         throttle.wait()
     assert waits == [1.0]
+
+
+def test_relevance_retains_deterministic_filter_and_safe_banner(quota_adapter, monkeypatch, caplog):
+    from core import flags
+    from core.models import JobRecord
+    from discovery import relevance
+    from discovery.watchlist import Preferences
+
+    monkeypatch.setattr(relevance.log, "propagate", True)
+    monkeypatch.setattr(relevance, "messages", lambda prompt: [
+        {"role": "user", "content": prompt}])
+    banner = []
+    monkeypatch.setattr(flags, "note_llm_error", lambda *args: banner.append(args))
+    jobs = [JobRecord(company="example-co", job_id=str(n), title=title,
+                      jd_url="https://example.invalid/jobs/" + str(n), jd_text="Synthetic JD")
+            for n, title in enumerate(("Platform Engineer", "Sales Representative"))]
+    prefs = Preferences(titles=["Platform Engineer"])
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        litellm.completion(**_KWARGS)
+    assert relevance.relevant(jobs, prefs, model=_KWARGS["model"]) == jobs[:1]
+    assert banner and banner[0][0] == "relevance screen"
+    assert _KIND in banner[0][1] and _SENTINEL not in repr(banner)
+    assert _SENTINEL not in caplog.text
+    quota_adapter(caught.value)

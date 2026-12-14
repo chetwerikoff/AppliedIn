@@ -963,3 +963,104 @@ def test_tailor_quota_uses_latest_preparation_witness(harness):
     assert row["status"] == "found" and row["match_score"] is None
     assert datetime.fromisoformat(row["scorer_retry_at"]) == reset
     assert not row.get("resume_s3_key") and not h.saved
+
+
+@pytest.fixture
+def active_quota(monkeypatch):
+    from core import throttle
+
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: NOW.timestamp(), monotonic=lambda: 100.0))
+    return throttle.note_quota({"error": {
+        "type": "usage_limit_reached", "resets_in": 7200}})
+
+
+def test_active_quota_retailor_keeps_pending_note_and_authority(harness, active_quota, monkeypatch):
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="tailored", tailor_note="Original note", apply_requested_at="synthetic",
+               gate_reason="approval")
+    original = deepcopy(row)
+    released = []
+    h.stores.queue = SimpleNamespace(
+        claim_human_outcome=lambda _: True,
+        release_human_outcome=lambda _: released.append("company"),
+        in_flight=lambda: set(), has_pending=lambda _: True,
+        remove=lambda _: pytest.fail("pending work withdrawn during known quota"))
+    monkeypatch.setattr(R, "_release", lambda *a: released.append("preparation"))
+    result = R.retailor(h.pk, "New note", h.stores)
+    assert result["result"] == "refused" and result["reason"] == active_quota.kind
+    assert result["limited_until"] == active_quota.limited_until
+    assert h.stores.tracking.row == original
+    assert released == ["company", "preparation"]
+
+
+def test_inflight_retailor_quota_is_manual_error_not_found(harness, monkeypatch):
+    from core import throttle
+
+    h = harness
+    h.stores.tracking.row.update(status="tailored", tailor_note="Original note")
+    pending = [h.pk]
+    h.stores.queue = SimpleNamespace(
+        claim_human_outcome=lambda _: True, release_human_outcome=lambda _: None,
+        in_flight=lambda: set(), has_pending=lambda pk: pk in pending,
+        remove=lambda pk: not pending.remove(pk))
+    reset = NOW + timedelta(hours=2)
+
+    async def fail(*args):
+        assert R._pdf_patch(h.pk, h.stores, {"resume_s3_key": "resumes/partial.pdf"}) is None
+        raise throttle.QuotaUnavailable(reset.timestamp())
+
+    monkeypatch.setattr(R, "_tailor_only", fail)
+    result = R.retailor(h.pk, "New note", h.stores)
+    row = h.stores.tracking.row
+    assert result["reason"] == "usage_limit_reached"
+    assert row["status"] == "error" and row["tailor_note"] == "New note"
+    assert not row.get("resume_s3_key") and row["match_score"] is None
+    assert not pending and not R._reader_eligible(row)
+
+
+def test_active_quota_model_gate_does_not_bank_or_continue(harness, active_quota, monkeypatch):
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="needs_human", gate_source="tailor", gate_call_id="synthetic-call",
+               gate_reason="unknown_field", gate_pending={"question": "Synthetic question?"})
+    # The gate belongs to the current posting/session, not a stale one.
+    session = SimpleNamespace(state={"jd_text": row["jd_text"],
+        "posting_guard_generation": row["posting_guard"].get("generation", "")})
+    monkeypatch.setattr(R, "_session_service", lambda: SimpleNamespace(
+        get_session=AsyncMock(return_value=session)))
+    h.stores.answer_bank = SimpleNamespace(put=lambda *a, **k: pytest.fail("answer banked"))
+    monkeypatch.setattr(R, "_resume_job_async", AsyncMock(side_effect=AssertionError("continued")))
+    original = deepcopy(row)
+    result = R.resume_job(h.pk, "Synthetic answer", h.stores)
+    assert result["result"] == "refused" and result["reason"] == active_quota.kind
+    assert result["limited_until"] == active_quota.limited_until
+    assert h.stores.tracking.row == original
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_inflight_gate_quota_fails_closed_under_current_witness(harness, monkeypatch, conflict):
+    from core import throttle
+
+    h = harness
+    row = h.stores.tracking.row
+    row.update(status="needs_human", gate_source="tailor", gate_call_id="synthetic-call",
+               gate_reason="unknown_field", gate_pending={"question": "Synthetic question?"})
+    observed = deepcopy(row)
+    deadline = NOW + timedelta(hours=2)
+
+    async def fail(*args, **kwargs):
+        if conflict:
+            row.update(status="skipped", jd_read_revision=99)
+        raise throttle.QuotaUnavailable(deadline.timestamp())
+
+    monkeypatch.setattr(R, "_drive_preparation", fail)
+    result = R._run(R._drive_async(None, h.pk, None, h.stores, gate_observed=observed))
+    if conflict:
+        assert result["result"] == "conflict" and row["status"] == "skipped"
+    else:
+        assert result["reason"] == "usage_limit_reached" and "Reopen" in result["detail"]
+        assert row["status"] == "error" and not row["gate_call_id"]
+        assert not row["resume_s3_key"] and row["match_score"] is None

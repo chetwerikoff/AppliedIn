@@ -9,6 +9,7 @@ first run can identify where the pinned library still carries reset evidence.
 from __future__ import annotations
 
 import asyncio
+import json
 import traceback
 from types import SimpleNamespace
 
@@ -49,12 +50,14 @@ def _has_reset(value):
 
 
 @pytest.fixture
-def quota_adapter(monkeypatch, tmp_path):
+def quota_adapter(monkeypatch, tmp_path, request):
+    mode = getattr(request, "param", "http")
     install()
     trace = []
     dispatches = []
     waits = []
     now = [100.0]
+    observed_at = []
 
     def sleep(seconds):
         waits.append(seconds)
@@ -117,6 +120,7 @@ def quota_adapter(monkeypatch, tmp_path):
     observe_quota = throttle.note_quota
 
     def probe_quota(payload):
+        observed_at.append(throttle.time.time())
         trace.append(("HTTP response hook", _has_reset(payload)))
         return observe_quota(payload)
 
@@ -159,10 +163,22 @@ def quota_adapter(monkeypatch, tmp_path):
         )
         trace.append(("provider dispatch", dispatches[-1], expected_endpoint))
         assert expected_endpoint
+        payload = {"error": {"type": _KIND, "message": _SENTINEL,
+                             "resets_in": _RESET_SECONDS}}
+        if mode == "short_then_quota" and len(dispatches) == 1:
+            return httpx.Response(429, request=request, headers={"Retry-After": "1"},
+                                  json={"error": {"type": "rate_limit_error",
+                                                  "message": "rate limit"}})
+        if mode in ("sse", "sse_failed"):
+            event = ({"type": "error", **payload} if mode == "sse" else
+                     {"type": "response.failed", "response": payload})
+            data = ("data: " + json.dumps(event) + "\r\n\r\n").encode()
+            return httpx.Response(200, request=request,
+                                  headers={"Content-Type": "text/event-stream"},
+                                  content=data)
         return httpx.Response(
             429, request=request, headers={"Retry-After": str(_RESET_SECONDS)},
-            json={"error": {"type": _KIND, "message": _SENTINEL,
-                            "resets_in": _RESET_SECONDS}},
+            json=payload,
         )
 
     # Inject the transport via the actual Responses handler's client
@@ -184,14 +200,14 @@ def quota_adapter(monkeypatch, tmp_path):
         observe("outer completion", exc)
         safe = _SENTINEL not in "".join(traceback.format_exception(exc))
         assert (
-            len(dispatches) == 1
+            len(dispatches) == (2 if mode == "short_then_quota" else 1)
             and ("provider dispatch", 1, True) in trace
             and ("HTTP response hook", True) in trace
             and all(wait < _RESET_SECONDS for wait in waits)
             and safe
             and isinstance(exc, throttle.QuotaUnavailable)
             and exc.kind == _KIND
-            and exc.deadline.timestamp() == 1_800_000_000 + _RESET_SECONDS
+            and exc.deadline.timestamp() == observed_at[-1] + _RESET_SECONDS
             and throttle.state()["limited_until"] == exc.limited_until
         ), (f"dispatches={len(dispatches)} waits={waits} sanitized={safe} "
             f"trace={trace}")
@@ -251,3 +267,87 @@ def test_invalid_relative_reset_never_creates_long_quota(monkeypatch, reset):
     monkeypatch.setattr(throttle, "_quota_until", 0.0)
     assert throttle.note_quota({"error": {"type": _KIND, "resets_in": reset}}) is None
     assert throttle.quota_error() is None
+
+
+@pytest.mark.parametrize("quota_adapter", ["sse", "sse_failed"], indirect=True)
+def test_sync_quota_from_stream_iteration_is_typed(quota_adapter):
+    stream = litellm.completion(**_KWARGS, stream=True)
+    assert throttle.quota_error() is None  # The external stream already exists.
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        list(stream)
+    quota_adapter(caught.value)
+
+
+@pytest.mark.parametrize("quota_adapter", ["sse", "sse_failed"], indirect=True)
+async def test_async_quota_from_stream_iteration_is_typed(quota_adapter):
+    stream = await litellm.acompletion(**_KWARGS, stream=True)
+    assert throttle.quota_error() is None
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        async for _ in stream:
+            pass
+    quota_adapter(caught.value)
+
+
+@pytest.mark.parametrize("quota_adapter", ["sse"], indirect=True)
+def test_implicit_sync_collection_quota_is_typed(quota_adapter):
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        litellm.completion(**_KWARGS)
+    quota_adapter(caught.value)
+
+
+@pytest.mark.parametrize("quota_adapter", ["sse"], indirect=True)
+async def test_implicit_async_collection_quota_is_typed(quota_adapter):
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        await litellm.acompletion(**_KWARGS)
+    quota_adapter(caught.value)
+
+
+@pytest.mark.parametrize("quota_adapter", ["short_then_quota"], indirect=True)
+def test_actual_sync_short_429_can_retry(quota_adapter):
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        litellm.completion(**_KWARGS)
+    quota_adapter(caught.value)
+
+
+@pytest.mark.parametrize("quota_adapter", ["short_then_quota"], indirect=True)
+async def test_actual_async_short_429_can_retry(quota_adapter):
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        await litellm.acompletion(**_KWARGS)
+    quota_adapter(caught.value)
+
+
+def test_duplicate_response_never_slides_relative_deadline(monkeypatch):
+    from core.chatgpt_stream import _observe_response_quota
+
+    now = [1_800_000_000.0]
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(throttle, "_quota_until", 0.0)
+    response = httpx.Response(429)
+    payload = {"error": {"type": _KIND, "resets_in": 7200}}
+    first = _observe_response_quota(response, payload)
+    now[0] += 100
+    assert _observe_response_quota(response, payload).deadline == first.deadline
+    now[0] += 7200
+    assert _observe_response_quota(response, payload).deadline == first.deadline
+    assert throttle.quota_error() is None
+
+
+def test_short_waiter_stops_when_other_lane_observes_quota(monkeypatch):
+    monotonic = [100.0]
+    epoch = [1_800_000_000.0]
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        monotonic[0] += seconds
+        epoch[0] += seconds
+        throttle.note_quota({"error": {"type": _KIND, "resets_in": 7200}})
+
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: epoch[0], monotonic=lambda: monotonic[0], sleep=sleep))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limit"):
+        monkeypatch.setattr(throttle, name, 0.0)
+    throttle.note_rate_limit()
+    with pytest.raises(throttle.QuotaUnavailable):
+        throttle.wait()
+    assert waits == [1.0]

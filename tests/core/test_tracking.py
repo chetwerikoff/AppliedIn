@@ -770,20 +770,23 @@ def test_redis_initial_board_pin_is_in_conditional_value(monkeypatch):
     from core.storage.local import RedisTracking
 
     raw = fakeredis.FakeRedis(decode_responses=True)
-    original_set = raw.set
+    original_pipeline = raw.pipeline
     puts = []
 
-    def spy(key, value, **kw):
-        if key.startswith("app:"):
-            puts.append((key, json.loads(value), dict(kw)))
-            assert kw.get("nx") is True
-            # The second SET NX may offer a different pin, but the conditional
-            # rejection must preserve the initially committed identity.
-            if len(puts) == 1:
-                assert json.loads(value)["greenhouse_board"] == "example-board"
-        return original_set(key, value, **kw)
+    def spy_pipeline(*args, **kwargs):
+        pipe = original_pipeline(*args, **kwargs)
+        original_set = pipe.set
 
-    monkeypatch.setattr(raw, "set", spy)
+        def spy(key, value, **kw):
+            if key.startswith("app:"):
+                assert pipe.explicit_transaction
+                puts.append((key, json.loads(value), dict(kw)))
+            return original_set(key, value, **kw)
+
+        pipe.set = spy
+        return pipe
+
+    monkeypatch.setattr(raw, "pipeline", spy_pipeline)
     store = RedisTracking(raw)
     job = JobRecord(
         company="example-co", job_id="731205", title="Platform Engineer",
@@ -797,8 +800,8 @@ def test_redis_initial_board_pin_is_in_conditional_value(monkeypatch):
     assert not store.put_new(job.model_copy(update={"greenhouse_board": "other-board"}))
     assert store.get(job.pk)["greenhouse_board"] == "example-board"
     assert all(row["pk"] == job.pk and row["job_id"] == "731205" for _, row, _ in puts)
-    assert len(puts) == 2
-    assert [row["greenhouse_board"] for _, row, _ in puts] == ["example-board", "other-board"]
+    assert len(puts) == 1
+    assert puts[0][1]["greenhouse_board"] == "example-board"
 
 
 # Issue #138: missing Greenhouse board pin only, with original row witnesses.

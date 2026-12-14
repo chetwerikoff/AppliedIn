@@ -97,8 +97,8 @@ class RedisTracking(AbstractTracking):
         pipe.execute()
 
     def put_new(self, job: JobRecord, *, status: Status = Status.FOUND) -> bool:
-        # Build the full identity first: SET NX must never expose a temporary
-        # placeholder that another preflight might read as a persisted job.
+        # Build the full identity first; no temporary placeholder or row-only
+        # publication may be visible to another reader.
         from datetime import datetime
         from tools import posting_guard as pg
 
@@ -121,17 +121,24 @@ class RedisTracking(AbstractTracking):
         }
         if job.greenhouse_board:
             row["greenhouse_board"] = job.greenhouse_board
-        if not self.r.set(f"app:{job.pk}", json.dumps(row, default=str), nx=True):
-            return False
-        # Only indexes follow the atomic first row. Never write the row again:
-        # a concurrent update after SET NX must not be overwritten by indexing.
-        pipe = self.r.pipeline()
-        if not is_internal_pk(job.pk):
-            pipe.sadd(f"status:{status.value}", job.pk)
-        if row.get("jd_hash"):
-            pipe.hset("jdhash", row["jd_hash"], job.pk)
-        pipe.execute()
-        return True
+        key = f"app:{job.pk}"
+        for _ in range(16):
+            try:
+                with self.r.pipeline() as pipe:
+                    pipe.watch(key)
+                    if pipe.get(key) is not None:
+                        return False
+                    pipe.multi()
+                    pipe.set(key, json.dumps(row, default=str))
+                    if not is_internal_pk(job.pk):
+                        pipe.sadd(f"status:{status.value}", job.pk)
+                    if row.get("jd_hash"):
+                        pipe.hset("jdhash", row["jd_hash"], job.pk)
+                    pipe.execute()
+                    return True
+            except WatchError:
+                continue
+        raise RuntimeError("Tracking create exhausted Redis WATCH contention")
 
     def set_status(self, pk: str, status: Status, **attrs: Any) -> None:
         """Merge onto the WATCHed row and reject unbound posting-guard writes.

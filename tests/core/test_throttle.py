@@ -8,6 +8,7 @@ first run can identify where the pinned library still carries reset evidence.
 
 from __future__ import annotations
 
+import asyncio
 import traceback
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ import pytest
 import tenacity
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.chatgpt.authenticator import Authenticator
+from litellm.llms.custom_httpx import llm_http_handler
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 from core import throttle
@@ -27,7 +29,9 @@ _RESET_SECONDS = 7200
 _SENTINEL = "synthetic-provider-private-message"
 _MESSAGES = [{"role": "user", "content": "Synthetic request"}]
 _KWARGS = {
-    "model": "chatgpt/gpt-6-luna",
+    # The offline bundled LiteLLM 1.92.0 map registers this model in
+    # Responses mode. An unregistered alias can select the chat adapter.
+    "model": "chatgpt/gpt-5.4",
     "messages": _MESSAGES,
     "api_base": "https://example.invalid/backend-api/codex",
 }
@@ -138,37 +142,53 @@ def quota_adapter(monkeypatch, tmp_path):
     monkeypatch.setattr(AsyncHTTPHandler, "post", observe_async_post)
 
     def response(request):
-        assert request.url.host == "example.invalid"
-        assert request.url.path.endswith("/responses")
         dispatches.append(len(dispatches) + 1)
-        trace.append(("provider dispatch", dispatches[-1]))
+        expected_endpoint = (
+            request.url.host == "example.invalid"
+            and request.url.path == "/backend-api/codex/responses"
+        )
+        trace.append(("provider dispatch", dispatches[-1], expected_endpoint))
+        assert expected_endpoint
         return httpx.Response(
             429, request=request, headers={"Retry-After": str(_RESET_SECONDS)},
             json={"error": {"type": _KIND, "message": _SENTINEL,
                             "resets_in": _RESET_SECONDS}},
         )
 
-    def send(self, request, **kwargs):
-        return response(request)
-
-    async def asend(self, request, **kwargs):
-        return response(request)
-
-    monkeypatch.setattr(httpx.Client, "send", send)
-    monkeypatch.setattr(httpx.AsyncClient, "send", asend)
+    # Inject the transport via the actual Responses handler's client
+    # factories, bypassing only connection creation and cached real clients.
+    # HTTPHandler.post, AsyncHTTPHandler.post, status translation and all
+    # library retry decisions still execute.
+    sync_client = httpx.Client(transport=httpx.MockTransport(response))
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(response))
+    sync_handler = HTTPHandler(client=sync_client)
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client",
+                        lambda self, *args, **kwargs: async_client)
+    async_handler = AsyncHTTPHandler()
+    monkeypatch.setattr(llm_http_handler, "_get_httpx_client",
+                        lambda *args, **kwargs: sync_handler)
+    monkeypatch.setattr(llm_http_handler, "get_async_httpx_client",
+                        lambda *args, **kwargs: async_handler)
 
     def verify(exc):
         observe("outer completion", exc)
         safe = _SENTINEL not in "".join(traceback.format_exception(exc))
         assert (
             len(dispatches) == 1
+            and ("provider dispatch", 1, True) in trace
+            and any(entry[0].endswith("HTTP handler") and any(entry[2:])
+                    for entry in trace)
             and all(wait < _RESET_SECONDS for wait in waits)
             and safe
             and _KIND in str(exc)
         ), (f"dispatches={len(dispatches)} waits={waits} sanitized={safe} "
             f"trace={trace}")
 
-    return verify
+    try:
+        yield verify
+    finally:
+        sync_client.close()
+        asyncio.run(async_client.aclose())
 
 
 def test_sync_quota_error_does_not_dispatch_again(quota_adapter):

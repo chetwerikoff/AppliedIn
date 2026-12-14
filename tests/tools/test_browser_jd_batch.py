@@ -107,10 +107,11 @@ class _Tracking:
 
     def update_posting_guard(self, pk, observed, inspected=None, *,
                              reviewed_generation=None, source_witness=False,
-                             settle_refusal=False):
-        from core.storage.base import guard_observation_matches, guard_patch
+                             settle_refusal=False, reader_observation=False):
+        from core.storage.base import guard_observation_matches, guard_patch, reader_guard_matches
         current = self.get_current(pk)
-        if not guard_observation_matches(current, observed):
+        matches = reader_guard_matches if reader_observation else guard_observation_matches
+        if not matches(current, observed):
             return False
         patch = guard_patch(current, inspected,
                             reviewed_generation=reviewed_generation,
@@ -126,8 +127,9 @@ class _Tracking:
         self.rows[pk].update(kw)
 
     def update_if_status(self, pk, expected_status, updates, *, expected_reader):
-        fixed = ("jd_read_attempts", "jd_read_retry_at", "jd_read_revision",
-                 "jd_text", "jd_read_prepare_only")
+        from core.storage.base import reader_compare_fields
+
+        fixed = reader_compare_fields(expected_reader)
         row = self.rows.get(pk)
         if row is None or row.get("status") != getattr(expected_status, "value", expected_status):
             return False
@@ -661,9 +663,14 @@ def test_named_batch_member_exhausts_once_across_overlapping_admission(monkeypat
             assert row["fail_kind"] == "posting_reader_unavailable"
             assert row["jd_read_retry_at"] is None
         clock[0] += timedelta(seconds=300)
-    assert prefetch_browser_jds([original], stores) == 0
-    assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
-    assert calls == [url] * 3
+    exhausted = stores.tracking.get(pk)
+    assert "automatic reader budget exhausted; use explicit Retry" in exhausted["jd_read_error"]
+    for _ in range(5):
+        clock[0] += timedelta(minutes=5)
+        assert prefetch_browser_jds([original, exhausted], stores) == 0
+        assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+        assert stores.tracking.get(pk) == exhausted
+        assert calls == [url] * 3
 
 
 def test_named_batch_member_survives_later_shared_outage_without_charging_omissions(monkeypatch):
@@ -728,3 +735,50 @@ def test_model_batch_report_cannot_assert_a_named_member_failure(monkeypatch):
     monkeypatch.setattr(jd, "run_task", untrusted_report)
     assert jd.read_postings([url], with_gone=True, failures=failures) == ({}, set())
     assert failures == {}
+
+
+def test_batch_metadata_readback_does_not_rebase_on_new_reader_generation(monkeypatch):
+    """An ordinary browser-only result can race a newer same-status decision."""
+    from agent import run
+    from core.storage.local import RedisTracking
+    from core.models import JobRecord, Status
+    from types import SimpleNamespace
+    import fakeredis
+
+    url = "https://jobs.example.test/postings/42"
+    tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    job = JobRecord(company="example-co", job_id="42", title="Test role",
+                    jd_url=url, jd_text="")
+    assert tracking.put_new(job)
+    pk = job.pk
+    stores = SimpleNamespace(tracking=tracking)
+    original = tracking.get(pk)
+    run_task, calls = _fake_run_task([{"postings": [
+        {"url": url, "title": "Test role", "description": GOOD},
+    ]}])
+    monkeypatch.setattr(jd, "_browser_retry", (0, ""))
+    monkeypatch.setattr(jd, "available", lambda: (True, ""))
+    monkeypatch.setattr(jd, "run_task", run_task)
+    monkeypatch.setattr(run, "_browser_companies", lambda: {"example-co"})
+    monkeypatch.setattr(run, "_session_service", lambda: pytest.fail("no preparation"))
+    monkeypatch.setattr("core.events.emit", lambda *a, **kw: None)
+    write = tracking.update_posting_guard
+    newer = []
+
+    def interleave(target, observed, inspected, **kw):
+        assert jd.matched_source_witness(observed, inspected) is False
+        ok = write(target, observed, inspected, **kw)
+        assert ok
+        # A different admitted reader generation becomes visible before the
+        # metadata writer's read-back. This is not source-generation evidence.
+        tracking.set_status(pk, Status.TAILORING, jd_read_revision=9,
+                            jd_read_attempts=3, jd_read_error="newer reader attention")
+        newer.append(tracking.get(pk))
+        return ok
+
+    monkeypatch.setattr(tracking, "update_posting_guard", interleave)
+    assert prefetch_browser_jds([original], stores) == 0
+    assert tracking.get(pk) == newer[0]
+    assert prefetch_browser_jds([original], stores) == 0
+    assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
+    assert len(calls) == 1

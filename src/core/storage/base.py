@@ -489,6 +489,100 @@ def canonical_repair_patch(row: dict, new_url: str) -> tuple[dict, tuple[str, ..
         removes.append("fail_kind")
     return patch, tuple(removes)
 
+# Named exhaustion is distinct from the saturated backoff of generic failures.
+_READER_EXHAUSTION_MARKERS = {"no_jd", "jd_reader_exhausted", "posting_reader_unavailable"}
+_READER_RELEASE_FIELDS = (
+    "jd_read_error", "fail_reason", "error", "review_state", "review_expires_at",
+    "gate_generation", "submit_hold_state", "title", "posted_at",
+)
+
+
+def named_reader_exhausted(row: dict) -> bool:
+    from tools.jd import persisted_named_posting_read_failure
+
+    try:
+        attempts = row.get("jd_read_attempts")
+        if (isinstance(attempts, bool) or not isinstance(attempts, (int, Decimal))
+                or attempts < 3 or attempts != int(attempts)
+                or not persisted_named_posting_read_failure(row.get("jd_read_error"))):
+            return False
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if row.get("status") == "error":
+        return row.get("fail_kind") in {"posting_reader_unavailable", "jd_reader_exhausted"}
+    return (row.get("status") == "found"
+            and row.get("fail_kind") in _READER_EXHAUSTION_MARKERS | {None, ""})
+
+
+def reader_release_fields(original: dict, current: dict) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(
+        canonical_repair_witness_fields(original)
+        + canonical_repair_witness_fields(current) + _READER_RELEASE_FIELDS))
+
+
+def reader_release_matches(current: dict | None, original: dict) -> bool:
+    return (isinstance(current, dict)
+            and all((key in current) == (key in original)
+                    and (key not in current or current[key] == original[key])
+                    for key in reader_release_fields(original, current)))
+
+
+def reader_release_unprotected(row: dict) -> bool:
+    # The existing explicit Apply request is a compare witness, not a reset
+    # blocker. Recovery neither creates nor consumes that authority.
+    return (not any(row.get(key) for key in REPAIR_PROTECTED_FIELDS
+                    if key != "apply_requested_at")
+            and row.get("submit_hold_state") in (None, "", "clear", "cleared")
+            and not any(row.get(key) for key in (
+                "gate_reason", "gate_pending", "gate_call_id", "gate_generation",
+                "review_state", "review_expires_at", "submit_uncertain",
+                "submission_uncertain", "browser_started_at", "form_submitted_at",
+                "apply_started_at", "application_attempted_at")))
+
+
+def reader_release_patch(row: dict, inspected: dict, display: dict) -> dict | None:
+    """A new bound posting generation, not a new annotation of the old text."""
+    from tools import jd, posting_guard as pg
+
+    if not named_reader_exhausted(row):
+        return None
+    if set(display) - {"title", "posted_at"}:
+        raise ValueError("Unexpected reader recovery display field")
+    old_text, old_guard = row.get("jd_text"), row.get("posting_guard")
+    text, guard = inspected.get("text"), inspected.get("posting_guard")
+    if (not pg.valid(old_text, old_guard) or jd._unreadable(old_text)
+            or not pg.valid(text, guard) or jd._unreadable(text)
+            or jd.is_removal_notice(text)
+            or not jd.matched_source_witness(row, inspected)):
+        return None
+    merged = guard_patch(row, inspected, source_witness=True)
+    if merged is None:
+        return None
+    # Whitespace, casing and trailing application chrome are not new content.
+    def content(value):
+        return " ".join(pg.analyze(value, strip_trailing=True)["text"].casefold().split())
+
+    if (content(old_text) == content(merged["jd_text"])
+            or merged["posting_guard"]["generation"] == old_guard["generation"]):
+        return None
+    revision = row.get("jd_read_revision", 0)
+    if (isinstance(revision, bool) or not isinstance(revision, (int, Decimal))
+            or revision < 0 or revision != int(revision)):
+        return None
+    patch = {**merged, **display, "status": Status.FOUND.value,
+             "jd_read_attempts": 0, "jd_read_retry_at": None,
+             "jd_read_revision": int(revision) + 1, "jd_read_error": ""}
+    if row.get("fail_kind") in _READER_EXHAUSTION_MARKERS:
+        patch.update(fail_kind="", fail_reason="", error="")
+    else:
+        for field in ("fail_reason", "error"):
+            if (row.get(field) and
+                    (row[field] == row.get("jd_read_error")
+                     or jd.persisted_named_posting_read_failure(row[field]))):
+                patch[field] = ""
+    return patch
+
+
 class AbstractTracking(ABC):
     """The application tracking store (cloud: DynamoDB `applications`)."""
 
@@ -504,8 +598,13 @@ class AbstractTracking(ABC):
         self, pk: str, observed: dict, inspected: dict | None = None, *,
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
+        reader_recovery_display: dict | None = None,
     ) -> bool:
         """Atomically compare original row/guard witnesses and patch guard fields.
+
+        With reader_recovery_display, release named reader exhaustion only in
+        the same conditional write as independently matched, genuinely new JD.
+        Callers must inspect the existing claim and application queue first.
 
         Never infer review from dispatch intent. A false/conflicting write cannot
         turn stale observations into authorization.

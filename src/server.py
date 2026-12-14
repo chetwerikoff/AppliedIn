@@ -2720,14 +2720,34 @@ def create_app() -> FastAPI:
             company = page_company
 
         if row:
-            if not _commit_manual_posting(pk, stores, meta):
-                return {"ok": False, "error": "posting_guard_conflict"}
             patch = {"title": title}
             # #369 does not promise posted_at; never invent a timestamp.
             if isinstance(meta.get("posted_at"), str) and meta["posted_at"]:
                 patch["posted_at"] = meta["posted_at"]
-            if not _manual_update_display(stores, pk, patch):
-                return {"ok": False, "error": "tracking_conflict"}
+            from core.storage.base import reader_release_patch, reader_release_unprotected
+
+            # The independently read original URL can release exhaustion only
+            # against the row observed BEFORE the read. Never rebase recovery
+            # on a later GET or split guard publication from the budget reset.
+            if reader_release_patch(row, meta, patch) is not None:
+                from agent.run import _claimed, _active_apply_lease, _pending_apply_item
+
+                try:
+                    if (not reader_release_unprotected(row)
+                            or _claimed(pk, stores)
+                            or _active_apply_lease(pk, stores) is not False
+                            or _pending_apply_item(pk, stores) is not False
+                            or not stores.tracking.update_posting_guard(
+                                pk, row, meta, source_witness=True,
+                                reader_recovery_display=patch)):
+                        return {"ok": False, "error": "posting_guard_conflict"}
+                except Exception:
+                    return {"ok": False, "error": "posting_guard_conflict"}
+            else:
+                if not _commit_manual_posting(pk, stores, meta):
+                    return {"ok": False, "error": "posting_guard_conflict"}
+                if not _manual_update_display(stores, pk, patch):
+                    return {"ok": False, "error": "tracking_conflict"}
             return {"ok": True, "status": "existing", "pk": pk,
                     "company": company, "title": title}
 

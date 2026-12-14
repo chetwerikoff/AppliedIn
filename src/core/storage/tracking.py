@@ -18,6 +18,8 @@ from .base import (
     legacy_repair_row_allowed, tenant_pin_row_allowed,
     tenant_pin_witness_fields, tenant_pin_same_witness,
     guard_observation_matches, guard_patch, _GUARD_COMPARE,
+    reader_release_matches, reader_release_patch, reader_release_unprotected,
+    reader_release_fields,
     DIRECT_GATE_COMPARE, direct_gate_patch, grants_replace_patch,
     canonical_repair_row_allowed, canonical_repair_same_witness,
     canonical_repair_witness_fields, canonical_repair_patch,
@@ -88,19 +90,30 @@ class TrackingStore(AbstractTracking):
         self, pk: str, observed: dict, inspected: dict | None = None, *,
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
+        reader_recovery_display: dict | None = None,
     ) -> bool:
         """Read the base table consistently, then compare at UpdateItem commit."""
         current = self.get_current(pk)
-        if not guard_observation_matches(current, observed):
-            return False
-        patch = guard_patch(current, inspected,
-                            reviewed_generation=reviewed_generation,
-                            source_witness=source_witness,
-                            settle_refusal=settle_refusal)
+        if reader_recovery_display is not None:
+            if (not reader_release_matches(current, observed)
+                    or not reader_release_unprotected(current)
+                    or reviewed_generation is not None or settle_refusal
+                    or not source_witness or not isinstance(inspected, dict)):
+                return False
+            patch = reader_release_patch(current, inspected, reader_recovery_display)
+            compare_fields = reader_release_fields(observed, current)
+        else:
+            if not guard_observation_matches(current, observed):
+                return False
+            patch = guard_patch(current, inspected,
+                                reviewed_generation=reviewed_generation,
+                                source_witness=source_witness,
+                                settle_refusal=settle_refusal)
+            compare_fields = _GUARD_COMPARE
         if patch is None:
             return False
         names, values, conditions = {"#pk": "pk"}, {}, ["attribute_exists(#pk)"]
-        for i, key in enumerate(_GUARD_COMPARE):
+        for i, key in enumerate(compare_fields):
             field, param = f"#g{i}", f":g{i}"
             names[field] = key
             if key in observed:

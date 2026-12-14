@@ -27,7 +27,7 @@ from .base import (
     tenant_pin_row_allowed,
     tenant_pin_same_witness,
     guard_observation_matches,
-    guard_patch,
+    guard_patch, reader_release_matches, reader_release_patch, reader_release_unprotected,
     canonical_repair_row_allowed, canonical_repair_same_witness,
     canonical_repair_patch, direct_gate_patch, grants_replace_patch,
 )
@@ -182,28 +182,41 @@ class RedisTracking(AbstractTracking):
         self, pk: str, observed: dict, inspected: dict | None = None, *,
         reviewed_generation: str | None = None, source_witness: bool = False,
         settle_refusal: bool = False,
+        reader_recovery_display: dict | None = None,
     ) -> bool:
         key, hold = f"app:{pk}", f"submit_hold:{pk}"
+        recovering = reader_recovery_display is not None
+        claim = f"lock:job:{pk}"
         for _ in range(16):
             try:
                 with self.r.pipeline() as pipe:
-                    pipe.watch(key, hold)
+                    pipe.watch(key, hold, *([claim] if recovering else []))
                     raw = pipe.get(key)
                     if not raw:
                         pipe.unwatch()
                         return False
                     current = json.loads(raw)
-                    if not guard_observation_matches(current, observed):
-                        pipe.unwatch()
-                        return False
-                    # A separate durable hold takes priority over review.
-                    if (reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
-                        pipe.unwatch()
-                        return False
-                    patch = guard_patch(current, inspected,
-                                        reviewed_generation=reviewed_generation,
-                                        source_witness=source_witness,
-                                        settle_refusal=settle_refusal)
+                    if recovering:
+                        if (not reader_release_matches(current, observed)
+                                or not reader_release_unprotected(current)
+                                or pipe.get(hold) is not None or pipe.exists(claim)
+                                or reviewed_generation is not None or settle_refusal
+                                or not source_witness or not isinstance(inspected, dict)):
+                            pipe.unwatch()
+                            return False
+                        patch = reader_release_patch(current, inspected, reader_recovery_display)
+                    else:
+                        if not guard_observation_matches(current, observed):
+                            pipe.unwatch()
+                            return False
+                        # A separate durable hold takes priority over review.
+                        if (reviewed_generation is not None or settle_refusal) and pipe.get(hold) is not None:
+                            pipe.unwatch()
+                            return False
+                        patch = guard_patch(current, inspected,
+                                            reviewed_generation=reviewed_generation,
+                                            source_witness=source_witness,
+                                            settle_refusal=settle_refusal)
                     if patch is None:
                         pipe.unwatch()
                         return False

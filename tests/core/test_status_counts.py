@@ -15,7 +15,9 @@ from core.storage.local import RedisTracking
 
 @pytest.fixture
 def t():
-    return RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
+    return tracking
 
 
 def job(pk_company, jid):

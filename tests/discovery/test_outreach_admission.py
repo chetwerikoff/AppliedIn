@@ -141,6 +141,7 @@ def test_funded_real_apply_role_post_retains_normal_tracking_and_custom_lane(tmp
     settings = source(tmp_path, seen=datetime.now(UTC) - timedelta(minutes=1))
     settings.outreach_application_handoff_enabled = True
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     stores = SimpleNamespace(tracking=tracking)
     calls = []
     monkeypatch.setattr(server, "get_settings", lambda: settings)

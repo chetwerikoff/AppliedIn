@@ -251,6 +251,7 @@ def test_prefetch_loses_both_old_fill_and_gone_to_new_found_generation(monkeypat
         pk = "example-co#job-1"
         url = "https://example.test/jobs/1"
         tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+        tracking.rebuild_indexes()
         from core.models import JobRecord
         assert tracking.put_new(JobRecord(company="example-co", job_id="job-1",
                                           title="Test role", jd_url=url,

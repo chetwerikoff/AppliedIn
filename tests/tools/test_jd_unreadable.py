@@ -544,6 +544,7 @@ def test_manual_apply_role_readability_without_worker_private_import(
 
     assert jd._unreadable is _unreadable
     tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
     stores = SimpleNamespace(tracking=tracking)
     monkeypatch.setattr(server, "make_stores", lambda _settings: stores)
     monkeypatch.setattr(server.submit_hold, "blocked", lambda *a, **kw: False)

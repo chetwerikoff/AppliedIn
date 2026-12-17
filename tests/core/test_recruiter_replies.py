@@ -35,7 +35,7 @@ def test_model_call_is_tool_free_and_invalid_response_falls_back(monkeypatch):
     monkeypatch.setattr(litellm, "completion", lambda **kwargs: (calls.append(kwargs), Response())[1])
     assert reply_classifier.classify("synthetic body") == "unclassified"
     assert len(calls) == 1 and set(calls[0]) == {"model", "messages", "timeout", "max_tokens"}
-    assert calls[0]["timeout"] == 10 and calls[0]["max_tokens"] == 16
+    assert calls[0]["timeout"] == 30 and calls[0]["max_tokens"] == 1024
 
 def test_missing_model_access_skips_completion_without_disclosing_mail(monkeypatch):
     import litellm
@@ -364,7 +364,7 @@ def test_hostile_ingested_body_stays_out_of_storage_api_logs_and_actions(tmp_pat
     public = json.dumps(payload) + json.dumps(unassigned)
     stored = (tmp_path / reply_ingest.STATE_NAME).read_text()
     records = json.dumps(reply_ingest.read_records(settings))
-    assert len(model_calls) == 1 and model_calls[0]["timeout"] == 10
+    assert len(model_calls) == 1 and model_calls[0]["timeout"] == 30
     assert sentinel in model_calls[0]["messages"][1]["content"]
     assert reply_ingest.read_records(settings)[0]["label"] == "unclassified"
     assert sentinel not in stored + records + public + caplog.text

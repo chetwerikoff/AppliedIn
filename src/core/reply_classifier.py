@@ -42,8 +42,10 @@ def classify(text: str) -> str:
                     )},
                     {"role": "user", "content": str(text)},
                 ],
-                timeout=10,
-                max_tokens=16,
+                # Reasoning models (OpenCode Go DeepSeek) spend output tokens on
+                # reasoning before the label; 16 left the label empty.
+                timeout=30,
+                max_tokens=1024,
             )
         candidate = response.choices[0].message.content
         # unclassified is an internal failure marker, never an LLM success label.

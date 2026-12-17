@@ -22,11 +22,11 @@ def classify(text: str) -> str:
         from core.llm_access import missing_access
         from litellm import completion
 
-        if throttle.holding():
-            return "unclassified"
         settings = get_settings()
         model = settings.agent_model("relevance")
         if not model or missing_access(settings):
+            return "unclassified"
+        if throttle.holding(throttle.provider_for(model=model, settings=settings)):
             return "unclassified"
         # Recheck at the wrapper and actual request boundary if another lane
         # observes a hold after this query.

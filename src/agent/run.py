@@ -36,6 +36,29 @@ log = get_logger(__name__)
 _APP = "appliedin"
 _USER = "owner"   # ADK session namespace — one local user per install
 
+_GATE_AGENTS = {
+    "scorer": "scorer", "tailor": "tailor", "critic": "critic",
+    "applier": "", "direct": "",
+}
+
+
+def _model_provider(agent: str = "") -> str:
+    """Provider key for the configured model of one stage."""
+    try:
+        settings = get_settings()
+        model = settings.agent_model(agent)
+    except Exception:  # noqa: BLE001 — a missing setting must not hide a hold
+        settings, model = None, ""
+    return throttle.provider_for(model=model, settings=settings)
+
+
+def _gate_agent(row: dict) -> str:
+    return _GATE_AGENTS.get(str((row or {}).get("gate_source") or ""), "")
+
+
+def _quota_for(agent: str = "") -> throttle.QuotaUnavailable | None:
+    return throttle.quota_error(_model_provider(agent))
+
 
 def _session_service():
     # Durable sessions so a gated run can resume later. Local: sqlite file;
@@ -268,7 +291,7 @@ def _reader_eligible(row: dict, *, now: datetime | None = None,
             return False
         if _scorer_retry_pending(row, now):
             return False
-        if automatic and check_quota and throttle.quota_error() is not None:
+        if automatic and check_quota and _quota_for("scorer") is not None:
             return False
         deadline = row.get("jd_read_retry_at")
         if not deadline:
@@ -543,7 +566,7 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
         return _reader_storage_error(pk, stores, row, exc)
     if check:
         return check
-    if (quota := throttle.quota_error()) is not None:
+    if (quota := _quota_for("scorer")) is not None:
         return _quota_refusal(pk, quota)
     prepare_only = bool(prepare_only or row.get("jd_read_prepare_only")
                         or row.get("discovery_source") == "career_ops")
@@ -560,7 +583,7 @@ def run_job(pk: str, stores: Any = None, *, prepare_only: bool = False) -> dict:
             check = _reader_check(pk, row, stores)
             if check:
                 return check
-            if (quota := throttle.quota_error()) is not None:
+            if (quota := _quota_for("scorer")) is not None:
                 return _quota_refusal(pk, quota)
             committed, admitted = _reader_patch(
                 pk, row, stores, {"status": Status.TAILORING})
@@ -1909,7 +1932,7 @@ def retailor(pk: str, note: str | None = None, stores: Any = None) -> dict:
         check = _reader_check(pk, row, stores)
         if check:
             return check
-        if (quota := throttle.quota_error()) is not None:
+        if (quota := _quota_for("tailor")) is not None:
             return _quota_refusal(pk, quota, manual=True)
         if pending:
             if not queue.remove(pk):
@@ -2176,7 +2199,8 @@ def resume_job(pk: str, answer: str, stores: Any = None, *,
                           'refresh and answer the current question.'}
     approval = form_label is None and question.startswith("Ready to apply")
     if (form_label is None and not approval and row.get("gate_source") != "applier"
-            and call_id != "direct" and (quota := throttle.quota_error()) is not None):
+            and call_id != "direct"
+            and (quota := _quota_for(_gate_agent(row))) is not None):
         return _run(_resume_gate_quota_refusal(pk, row, stores, quota))
     if (form_label is not None
             or (question and not approval
@@ -2824,7 +2848,7 @@ async def _resume_job_async(pk: str, answer: str, call_id: str, stores: Any) -> 
     if session is None or _stale_posting(session, current, current.get("jd_text") or ""):
         return {"result": "gated", "pk": pk, "reason": "posting_guard_review_required",
                 "detail": "Posting changed; reopen and re-tailor with the current JD."}
-    if (quota := throttle.quota_error()) is not None:
+    if (quota := _quota_for(_gate_agent(current))) is not None:
         return _resume_gate_quota_result(pk, current, call_id, stores, quota)
     runner = Runner(agent=root_agent, app_name=_APP, session_service=sessions)
     # Answer the pending long-running ask_human call.
@@ -3072,7 +3096,7 @@ def _retry_job(pk: str, stores: Any = None, *,
                 pending = _pending_apply_item(pk, stores)
                 if pending is not False:
                     return _pending_refusal(pk, pending)
-            if (quota := throttle.quota_error()) is not None:
+            if (quota := _quota_for("scorer")) is not None:
                 return _quota_refusal(pk, quota, manual=True)
             changes = {
                 "status": Status.TAILORING, "fail_reason": "",
@@ -3448,7 +3472,8 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
     from .graph import _PDF_INVOCATION
     row = (observed if observed is not None else gate_observed
            if gate_observed is not None else stores.tracking.get(pk) or {})
-    if gate_observed is not None and (quota := throttle.quota_error()) is not None:
+    if gate_observed is not None and (
+            quota := _quota_for(_gate_agent(row))) is not None:
         return _resume_gate_quota_result(pk, row, row.get("gate_call_id"), stores, quota)
     if observed is not None:
         check = _reader_check(pk, row, stores)
@@ -3471,7 +3496,10 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
             if check:
                 return check
             quota = exc if isinstance(exc, throttle.QuotaUnavailable) else None
-            active = throttle.quota_error() if quota is not None else None
+            fallback_agent = "scorer" if observed is not None else _gate_agent(row)
+            active = (throttle.quota_error(quota.provider
+                                           or _model_provider(fallback_agent))
+                      if quota is not None else None)
             retry_at = (max(quota.deadline, active.deadline) if active else quota.deadline
                         ) if quota is not None else _utc_now() + _SCORER_RETRY_DELAY
             # A critic may fail after the tool has saved a draft. Neither the

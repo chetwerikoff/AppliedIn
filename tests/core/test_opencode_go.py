@@ -532,7 +532,7 @@ def _chatgpt_completion_response(request):
                           content=data.encode())
 
 
-def _cross_provider_transport(monkeypatch, tmp_path, *, hold, seen):
+def _cross_provider_transport(monkeypatch, tmp_path, *, hold, seen, plain=None):
     from litellm.llms.chatgpt.authenticator import Authenticator
 
     monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
@@ -542,6 +542,12 @@ def _cross_provider_transport(monkeypatch, tmp_path, *, hold, seen):
                         lambda self: "synthetic-account")
     monkeypatch.setattr(Authenticator, "get_api_base",
                         lambda self: "https://example.invalid/backend-api/codex")
+
+    def plain_rate_limit(request):
+        return httpx.Response(
+            429, request=request, headers={"Retry-After": "7"},
+            json={"error": {"type": "rate_limit_error",
+                            "message": "synthetic rate limit"}})
 
     def response(request):
         seen.append(request.url.path)
@@ -553,10 +559,14 @@ def _cross_provider_transport(monkeypatch, tmp_path, *, hold, seen):
                     json={"error": {"type": "usage_limit_reached",
                                     "resets_in": 7200,
                                     "message": _PROVIDER_SENTINEL}})
+            if plain == "chatgpt":
+                return plain_rate_limit(request)
             return _chatgpt_completion_response(request)
         if path.endswith("/chat/completions"):
             if hold == "go":
                 return _go_quota_response(request)
+            if plain == "go":
+                return plain_rate_limit(request)
             return httpx.Response(200, request=request, json=_completion_body())
         raise AssertionError(f"unexpected URL {request.url}")
 
@@ -657,6 +667,45 @@ async def test_short_cooldown_is_scoped_to_owning_provider(
         assert result.choices[0].message.content == "ok"
         assert len(seen) == 1
         assert clock.waits == []
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("limited", ["chatgpt", "go"])
+async def test_plain_rate_limit_callback_records_owning_provider_only(
+        monkeypatch, go_settings, clock, tmp_path, mode, limited):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    throttle.install()
+    install()
+    seen = []
+    sync_client, async_client = _cross_provider_transport(
+        monkeypatch, tmp_path, hold="none", plain=limited, seen=seen)
+    held = (throttle.CHATGPT_PROVIDER if limited == "chatgpt"
+            else throttle.GO_PROVIDER)
+    other = (throttle.GO_PROVIDER if limited == "chatgpt"
+             else throttle.CHATGPT_PROVIDER)
+    kwargs = (
+        {"model": "chatgpt/gpt-5.4", "messages": _MESSAGES,
+         "api_base": "https://example.invalid/backend-api/codex"}
+        if limited == "chatgpt"
+        else {"model": _GO_MODEL, "messages": _MESSAGES}
+    )
+    try:
+        if mode == "sync":
+            with pytest.raises(litellm.RateLimitError):
+                litellm.completion(**kwargs)
+        else:
+            with pytest.raises(litellm.RateLimitError):
+                await litellm.acompletion(**kwargs)
+        assert throttle.holding(held)
+        assert not throttle.holding(other)
+        state = throttle.state()
+        assert state["providers"][held]["kind"] == "rate_limit"
+        assert state["providers"].get(other, {}).get("kind") is None
+        assert len(seen) == 1
     finally:
         sync_client.close()
         await async_client.aclose()

@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 from .logging import get_logger
 
@@ -45,6 +47,7 @@ _last_limit = 0.0       # when we last saw one
 # Unlike short congestion, exhaustion must release workers, not park them.
 _quota_until = 0.0  # UTC epoch seconds; only validated provider evidence sets this
 _QUOTA_KIND = "usage_limit_reached"
+_GO_QUOTA_ERROR = "GoUsageLimitError"
 _NONWAITING = ContextVar("appliedin_nonwaiting_model", default=False)
 
 
@@ -112,38 +115,150 @@ def _positive_number(value):
         return None
 
 
-def note_quota(payload) -> QuotaUnavailable | None:
+def _header_value(headers, name: str):
+    if not headers:
+        return None
+    try:
+        if hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() == name:
+                    return value
+    except Exception:  # noqa: BLE001 — malformed headers cannot authorize a hold
+        return None
+    return None
+
+
+def _retry_after_deadline(headers, now: float) -> float | None:
+    raw = _header_value(headers, "retry-after")
+    if raw is None:
+        return None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        seconds = _positive_number(raw)
+        return now + seconds if seconds is not None else None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        seconds = _positive_number(float(text))
+    except (TypeError, ValueError, OverflowError):
+        seconds = None
+    if seconds is not None:
+        return now + seconds
+    # RFC HTTP-dates are valid Retry-After values too.
+    try:
+        parsed = parsedate_to_datetime(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        deadline = parsed.timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return deadline if math.isfinite(deadline) and deadline > now else None
+
+
+_GO_RESET_TOKEN = re.compile(
+    r"\s*(\d+)\s*(days?|hours?|hrs?|minutes?|mins?|seconds?|secs?)\b", re.I)
+_GO_RESET_PREFIX = re.compile(r"\bResets\s+in\s+", re.I)
+
+
+def _go_message_deadline(error: dict, now: float) -> float | None:
+    """Parse the documented Go message only when no header/fields carry reset."""
+    message = error.get("message")
+    if not isinstance(message, str):
+        return None
+    found = _GO_RESET_PREFIX.search(message)
+    if not found:
+        return None
+    rest = message[found.end():]
+    position = 0
+    seconds = 0
+    matched = False
+    while True:
+        token = _GO_RESET_TOKEN.match(rest, position)
+        if not token:
+            break
+        amount = int(token.group(1))
+        unit = token.group(2).lower()
+        if unit.startswith("day"):
+            factor = 86400
+        elif unit.startswith("h"):
+            factor = 3600
+        elif unit.startswith("m"):
+            factor = 60
+        else:
+            factor = 1
+        seconds += amount * factor
+        matched = True
+        position = token.end()
+    if not matched or seconds <= 0:
+        return None
+    try:
+        value = float(seconds)
+    except (OverflowError, ValueError):
+        return None
+    return now + value if math.isfinite(value) else None
+
+
+def _go_deadline(error: dict, headers, now: float) -> float | None:
+    if "resets_at" in error:
+        return _positive_number(error["resets_at"])
+    if "resets_in" in error:
+        seconds = _positive_number(error.get("resets_in"))
+        return now + seconds if seconds is not None else None
+    deadline = _retry_after_deadline(headers, now)
+    if deadline is not None:
+        return deadline
+    return _go_message_deadline(error, now)
+
+
+def is_go_quota(payload) -> bool:
+    """Recognize the OpenCode Go structured usage-limit error type."""
+    if not isinstance(payload, dict):
+        return False
+    error = payload.get("error", payload)
+    return isinstance(error, dict) and error.get("type") == _GO_QUOTA_ERROR
+
+
+def _record_quota(deadline: float, now: float) -> QuotaUnavailable | None:
+    global _quota_until
+    if deadline is None or deadline <= now:
+        return None
+    try:
+        QuotaUnavailable(deadline)
+    except (OverflowError, OSError, ValueError):
+        return None
+    first = _quota_until <= now
+    _quota_until = max(_quota_until, deadline) if not first else deadline
+    outcome = QuotaUnavailable(_quota_until)
+    if first:
+        log.warning("model quota exhausted: %s until %s",
+                    outcome.kind, outcome.limited_until)
+    return outcome
+
+
+def note_quota(payload, headers=None) -> QuotaUnavailable | None:
     """Observe a structured provider failure once, at its original boundary.
 
     The HTTP response hook is the sole observer for a dispatch. It stops that
     failure before LiteLLM can remap or redeliver it to a logging callback.
     """
-    global _quota_until
     if not isinstance(payload, dict):
         return None
     error = payload.get("error", payload)
-    if not isinstance(error, dict) or error.get("type") != _QUOTA_KIND:
+    if not isinstance(error, dict):
+        return None
+    kind = error.get("type")
+    if kind not in (_QUOTA_KIND, _GO_QUOTA_ERROR):
         return None
     with _lock:
         now = time.time()
-        if "resets_at" in error:
+        if kind == _GO_QUOTA_ERROR:
+            deadline = _go_deadline(error, headers, now)
+        elif "resets_at" in error:
             deadline = _positive_number(error["resets_at"])
         else:
             seconds = _positive_number(error.get("resets_in"))
             deadline = now + seconds if seconds is not None else None
-        if deadline is None or deadline <= now:
-            return None
-        try:
-            outcome = QuotaUnavailable(deadline)
-        except (OverflowError, OSError, ValueError):
-            return None
-        first = _quota_until <= now
-        _quota_until = max(_quota_until, deadline) if not first else deadline
-        outcome = QuotaUnavailable(_quota_until)
-        if first:
-            log.warning("model quota exhausted: %s until %s",
-                        outcome.kind, outcome.limited_until)
-        return outcome
+        return _record_quota(deadline, now)
 
 
 def _remaining() -> float:

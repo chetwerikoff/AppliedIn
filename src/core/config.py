@@ -163,6 +163,14 @@ class Settings(BaseSettings):
     # Cloud mode reaches the same class of model through Bedrock.
     bedrock_model: str = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
+    # OpenCode Go is an OpenAI-compatible gateway. Leaving its model empty keeps
+    # the shipped OpenAI path untouched; setting it makes the Go model the default
+    # for every daemon stage (per-agent overrides and orchestrator_model still
+    # win). The key is read only from the environment, never stored or logged.
+    opencode_go_model: str = ""
+    opencode_go_api_base: str = "https://opencode.ai/inference/go/openai/v1"
+    opencode_go_reasoning_effort: str = ""
+
     # Structured-output model for the stages that read a page and must return
     # parseable JSON. Orchestration models are set by orchestrator_model / the
     # per-agent overrides.
@@ -188,7 +196,18 @@ class Settings(BaseSettings):
     @property
     def llm_model(self) -> str:
         """The mode's default model, already a full LiteLLM string."""
+        go_model = self.opencode_go_model.strip()
+        if go_model:
+            return go_model
         return self.openai_model if self.mode == "local" else f"bedrock/{self.bedrock_model}"
+
+    def is_opencode_go_model(self, model: str) -> bool:
+        """Whether a model string is configured for the OpenCode Go gateway."""
+        name = (model or "").strip()
+        if not name:
+            return False
+        go_model = self.opencode_go_model.strip()
+        return bool((go_model and name == go_model) or name.startswith("opencode-go/"))
 
     @property
     def litellm_model(self) -> str:
@@ -292,6 +311,22 @@ class Settings(BaseSettings):
     outreach_pixel_loopback_port: int = 0
 
     aws_region: str = "us-east-1"
+
+
+_OPENCODE_GO_KEY_ENVS = (
+    "OPENCODE_API_KEY",
+    "OPENCODE_GO_API_KEY",
+    "APPLIEDIN_OPENCODE_GO_API_KEY",
+)
+
+
+def opencode_go_api_key() -> str:
+    """The OpenCode Go key, read only from the process environment."""
+    for name in _OPENCODE_GO_KEY_ENVS:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""
 
 
 @lru_cache

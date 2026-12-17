@@ -11,11 +11,14 @@ so those calls are streamed here and handed back as a normal ``ModelResponse``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import threading
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +26,82 @@ from . import throttle
 
 _MARKER = "_appliedin_chatgpt_stream"
 _ORIGINAL = "_appliedin_original"
+
+
+def _package_version() -> str:
+    try:
+        return version("appliedin")
+    except PackageNotFoundError:
+        from . import __version__
+
+        return __version__
+
+
+# One stable session id per work unit, never a raw pk or other owner value.
+_SESSION_ID = ContextVar("appliedin_opencode_go_session", default=None)
+_PROCESS_SESSION_ID = uuid.uuid4().hex
+
+
+def _session_digest(*parts: str) -> str:
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def job_session_id(pk: str, role: str) -> str:
+    """Session for one pk/agent-role unit; hashes away the pk."""
+    return _session_digest("job", str(role or ""), str(pk))
+
+
+def reply_session_id(record: object) -> str:
+    """Session for one reply record, derived from a hash of its identity."""
+    if isinstance(record, str):
+        key = record
+    elif isinstance(record, (bytes, bytearray)):
+        key = bytes(record).hex()
+    elif isinstance(record, dict):
+        key = json.dumps(record, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, default=str)
+    else:
+        key = str(record)
+    return _session_digest("reply", key)
+
+
+def current_session_id() -> str:
+    return _SESSION_ID.get() or _PROCESS_SESSION_ID
+
+
+@contextmanager
+def session_scope(*, pk: str | None = None, role: str = "",
+                  reply_record: object | None = None):
+    """Bind the OpenCode Go conversation id for the current async/thread unit."""
+    if pk is not None and reply_record is not None:
+        raise ValueError("choose one session target")
+    if pk is not None:
+        session = job_session_id(pk, role)
+    elif reply_record is not None:
+        session = reply_session_id(reply_record)
+    else:
+        session = None
+    token = _SESSION_ID.set(session)
+    try:
+        yield current_session_id()
+    finally:
+        _SESSION_ID.reset(token)
+
+
+@contextmanager
+def job_session(pk: str, role: str):
+    with session_scope(pk=pk, role=role) as session:
+        yield session
+
+
+@contextmanager
+def reply_session(record: object):
+    with session_scope(reply_record=record) as session:
+        yield session
 
 # ADK does not look up litellm.acompletion on each call. _ensure_litellm_imported
 # copies these two names into google.adk.models.lite_llm once, and LiteLLMClient
@@ -127,6 +206,90 @@ def _chatgpt_model(args: tuple, kwargs: dict) -> str | None:
     return model if isinstance(model, str) and model.startswith("chatgpt/") else None
 
 
+def _model_string(args: tuple, kwargs: dict) -> Any:
+    if "model" in kwargs:
+        return kwargs["model"]
+    return args[0] if args else None
+
+
+def _normalize_base(value: Any) -> str:
+    return str(value or "").strip().rstrip("/")
+
+
+def _go_config() -> tuple[str, str, str]:
+    try:
+        from .config import get_settings
+
+        settings = get_settings()
+    except Exception:  # noqa: BLE001 — never disrupt non-Go callers
+        return "", "", ""
+    return (
+        str(getattr(settings, "opencode_go_model", "") or "").strip(),
+        str(getattr(settings, "opencode_go_api_base", "") or "").strip(),
+        str(getattr(settings, "opencode_go_reasoning_effort", "") or "").strip(),
+    )
+
+
+def _is_go_model(model: Any, configured: str) -> bool:
+    if not isinstance(model, str):
+        return False
+    name = model.strip()
+    return bool(name and ((configured and name == configured)
+                          or name.startswith("opencode-go/")))
+
+
+def _resolved_base(args: tuple, kwargs: dict) -> Any:
+    base = kwargs.get("api_base")
+    if base is None:
+        base = kwargs.get("base_url")
+    return base
+
+
+def _is_go_endpoint_request(args: tuple, kwargs: dict) -> bool:
+    _, go_base, _ = _go_config()
+    base = _resolved_base(args, kwargs)
+    if not base:
+        model = _model_string(args, kwargs)
+        go_model, _, _ = _go_config()
+        if _is_go_model(model, go_model):
+            base = go_base
+    return bool(go_base and base
+                and _normalize_base(base) == _normalize_base(go_base))
+
+
+def _configure_go_request(args: tuple, kwargs: dict) -> dict:
+    """Apply Go settings/headers only when the resolved request is Go's endpoint."""
+    if _chatgpt_model(args, kwargs) is not None:
+        return kwargs
+    model = _model_string(args, kwargs)
+    go_model, go_base, go_effort = _go_config()
+    if not go_base:
+        return kwargs
+    base = _resolved_base(args, kwargs)
+    updated = kwargs
+    if not base and _is_go_model(model, go_model):
+        updated = {**kwargs, "api_base": go_base}
+        base = go_base
+    if not base or _normalize_base(base) != _normalize_base(go_base):
+        return updated
+    headers = dict(updated.get("extra_headers") or {})
+    for key in list(headers):
+        if str(key).lower() in ("user-agent", "x-opencode-session"):
+            headers.pop(key, None)
+    headers["User-Agent"] = f"appliedin/{_package_version()}"
+    headers["x-opencode-session"] = current_session_id()
+    updated = {**updated, "extra_headers": headers}
+    if go_effort and updated.get("reasoning_effort") is None:
+        updated = {**updated, "reasoning_effort": go_effort}
+    if not updated.get("api_key"):
+        from .config import opencode_go_api_key
+
+        key = opencode_go_api_key()
+        if key:
+            updated = {**updated, "api_key": key}
+    return updated
+
+
 def _sanitize_auth_failure(exc: Exception, args: tuple, kwargs: dict) -> None:
     model = _chatgpt_model(args, kwargs)
     if model is None:
@@ -199,6 +362,9 @@ def _assemble(chunks: list, messages: Any) -> Any:
 # being mapped or retried; it becomes a normal local error at our outer wrapper.
 # Never install a replacement handler or modify LiteLLM's retry configuration.
 _IN_COMPLETION = ContextVar("appliedin_completion_boundary", default=False)
+# Hooks live on shared LiteLLM HTTP clients. Only a request that entered the
+# wrapper with ChatGPT/Go (or its nested adapter call) may pass through them.
+_OBSERVE_QUOTA = ContextVar("appliedin_observe_quota", default=False)
 _HOOK_LOCK = threading.Lock()
 
 
@@ -209,7 +375,7 @@ class _QuotaStop(BaseException):
 
 
 def _request_gate(request):
-    if _IN_COMPLETION.get():
+    if _IN_COMPLETION.get() and _OBSERVE_QUOTA.get():
         try:
             if throttle.fail_fast():
                 throttle.admit_now()
@@ -220,7 +386,7 @@ def _request_gate(request):
 
 
 async def _async_request_gate(request):
-    if _IN_COMPLETION.get():
+    if _IN_COMPLETION.get() and _OBSERVE_QUOTA.get():
         try:
             if throttle.fail_fast():
                 throttle.admit_now()
@@ -240,7 +406,11 @@ def _observe_response_quota(response, payload):
         previous = response.extensions.get(_RESPONSE_QUOTA)
         if previous is not None:
             return throttle.quota_error() or previous
-        outcome = throttle.note_quota(payload)
+        if throttle.is_go_quota(payload):
+            outcome = throttle.note_quota(
+                payload, headers=getattr(response, "headers", None))
+        else:
+            outcome = throttle.note_quota(payload)
         if outcome is not None:
             response.extensions[_RESPONSE_QUOTA] = outcome
         return outcome
@@ -260,7 +430,11 @@ def _observe_sse_frame(response, decoder, frame):
         if kind == "response.failed":
             data = data.get("response")
         elif kind != "error":
-            continue
+            error = data.get("error")
+            if not (isinstance(error, dict)
+                    and error.get("type") in ("usage_limit_reached",
+                                              "GoUsageLimitError")):
+                continue
         outcome = _observe_response_quota(response, data)
         if outcome is not None:
             return outcome
@@ -332,7 +506,9 @@ class _QuotaStream:
 
 
 def _explicit_stream(result, args, kwargs, nested):
-    if (not nested and _chatgpt_model(args, kwargs) is not None
+    observed = (_chatgpt_model(args, kwargs) is not None
+                or _is_go_endpoint_request(args, kwargs))
+    if (not nested and observed
             and kwargs.get("stream") is True
             and (hasattr(result, "__next__") or hasattr(result, "__anext__"))):
         return _QuotaStream(result)
@@ -340,7 +516,7 @@ def _explicit_stream(result, args, kwargs, nested):
 
 
 def _response_quota(response):
-    if not _IN_COMPLETION.get():
+    if not (_IN_COMPLETION.get() and _OBSERVE_QUOTA.get()):
         return
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
         _observe_stream(response, asynchronous=False)
@@ -363,7 +539,7 @@ def _response_quota(response):
 
 
 async def _async_response_quota(response):
-    if not _IN_COMPLETION.get():
+    if not (_IN_COMPLETION.get() and _OBSERVE_QUOTA.get()):
         return
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
         _observe_stream(response, asynchronous=True)
@@ -401,8 +577,20 @@ def _register_hooks(handler, *, asynchronous):
             handler.event_hooks = hooks
 
 
+def _go_provider(args, kwargs) -> str:
+    explicit = kwargs.get("custom_llm_provider")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower()
+    model = _model_string(args, kwargs)
+    if isinstance(model, str) and "/" in model:
+        return model.split("/", 1)[0].strip().lower()
+    return "openai"
+
+
 def _prepare_attempt_hooks(args, kwargs, *, asynchronous):
-    if _chatgpt_model(args, kwargs) is None:
+    chatgpt = _chatgpt_model(args, kwargs) is not None
+    go_request = _is_go_endpoint_request(args, kwargs)
+    if not chatgpt and not go_request:
         return
     from litellm import LlmProviders
     from litellm.llms.custom_httpx import llm_http_handler as adapter
@@ -412,8 +600,13 @@ def _prepare_attempt_hooks(args, kwargs, *, asynchronous):
     if asynchronous:
         # The pinned async completion-to-Responses bridge does not forward
         # its explicit client parameter; the adapter selects this cache key.
+        provider_name = "chatgpt" if chatgpt else _go_provider(args, kwargs)
+        try:
+            provider = LlmProviders(provider_name)
+        except ValueError:
+            return
         handler = adapter.get_async_httpx_client(
-            llm_provider=LlmProviders("chatgpt"), params=params,
+            llm_provider=provider, params=params,
             shared_session=kwargs.get("shared_session"),
         )
     else:
@@ -428,7 +621,12 @@ def _wrap_completion(original: Any) -> Any:
         with throttle.nonwaiting(throttle.fail_fast()):
             nested = _IN_COMPLETION.get()
             token = _IN_COMPLETION.set(True)
+            observe_token = None
             try:
+                kwargs = _configure_go_request(args, kwargs)
+                observed = (_chatgpt_model(args, kwargs) is not None
+                            or _is_go_endpoint_request(args, kwargs))
+                observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
                         throttle.admit_now()
@@ -453,6 +651,8 @@ def _wrap_completion(original: Any) -> Any:
                 _sanitize_auth_failure(exc, args, kwargs)
                 raise
             finally:
+                if observe_token is not None:
+                    _OBSERVE_QUOTA.reset(observe_token)
                 _IN_COMPLETION.reset(token)
 
     completion.__name__ = "completion"
@@ -465,7 +665,12 @@ def _wrap_acompletion(original: Any) -> Any:
         with throttle.nonwaiting(throttle.fail_fast()):
             nested = _IN_COMPLETION.get()
             token = _IN_COMPLETION.set(True)
+            observe_token = None
             try:
+                kwargs = _configure_go_request(args, kwargs)
+                observed = (_chatgpt_model(args, kwargs) is not None
+                            or _is_go_endpoint_request(args, kwargs))
+                observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
                         throttle.admit_now()
@@ -490,6 +695,8 @@ def _wrap_acompletion(original: Any) -> Any:
                 _sanitize_auth_failure(exc, args, kwargs)
                 raise
             finally:
+                if observe_token is not None:
+                    _OBSERVE_QUOTA.reset(observe_token)
                 _IN_COMPLETION.reset(token)
 
     acompletion.__name__ = "acompletion"

@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 from uuid import uuid4
 
-from core.config import Settings, get_settings
+from core.config import Settings, get_settings, opencode_go_api_key
 
 # agent_model("") is the applier's field mapper, a real completion() call.
 # chrome_model is deliberately absent: it is the Claude CLI's model, not a
@@ -33,6 +33,17 @@ _OPENAI_PROBLEM = "OPENAI_API_KEY is not set."
 _CHATGPT_PROBLEM = (
     "ChatGPT subscription is not signed in. Run ./appliedin login-chatgpt."
 )
+_GO_PROBLEM = "OPENCODE_API_KEY is not set for OpenCode Go."
+
+
+def _is_go_model(model: str, settings: Settings) -> bool:
+    classify = getattr(settings, "is_opencode_go_model", None)
+    if callable(classify):
+        return bool(classify(model))
+    name = (model or "").strip()
+    configured = str(getattr(settings, "opencode_go_model", "") or "").strip()
+    return bool(name and ((configured and name == configured)
+                          or name.startswith("opencode-go/")))
 
 
 def configured_models(settings: Settings) -> list[str]:
@@ -48,6 +59,9 @@ def configured_models(settings: Settings) -> list[str]:
     names = [settings.agent_model(agent) for agent in _AGENTS]
     names.append(settings.litellm_model)
     names.append(settings.browser_model)
+    go_model = str(getattr(settings, "opencode_go_model", "") or "").strip()
+    if go_model:
+        names.append(go_model)
     # A blanket override for the ADK agents. The per-stage settings still apply
     # everywhere else, so both have to be covered.
     adk = os.environ.get("APPLIEDIN_ADK_MODEL", "").strip()
@@ -94,7 +108,9 @@ def missing_access(settings: Settings) -> list[str]:
     seen: set[str] = set()
     for model in configured_models(settings):
         provider = _provider(model)
-        if provider == "chatgpt":
+        if _is_go_model(model, settings):
+            problem = "" if opencode_go_api_key() else _GO_PROBLEM
+        elif provider == "chatgpt":
             problem = "" if chatgpt_token_path().is_file() else _CHATGPT_PROBLEM
         elif provider == "openai":
             problem = "" if os.environ.get("OPENAI_API_KEY", "").strip() else _OPENAI_PROBLEM

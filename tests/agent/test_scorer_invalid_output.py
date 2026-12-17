@@ -1095,6 +1095,10 @@ def test_production_adapter_quota_defers_guarded_row_until_reset(harness, monkey
     dispatches = []
     model = "chatgpt/gpt-5.4"
     api_base = "https://example.invalid/backend-api/codex"
+    from core import config
+
+    monkeypatch.setenv("APPLIEDIN_ORCHESTRATOR_MODEL", model)
+    config.get_settings.cache_clear()
     monkeypatch.setattr(R, "_utc_now", lambda: clock[0])
     monkeypatch.setattr(throttle, "time", SimpleNamespace(
         time=lambda: clock[0].timestamp(),
@@ -1193,3 +1197,43 @@ def test_production_adapter_quota_defers_guarded_row_until_reset(harness, monkey
     finally:
         sync_client.close()
         R._run(async_client.aclose())
+        config.get_settings.cache_clear()
+
+
+def test_run_job_precheck_checks_configured_stage_provider(harness, monkeypatch):
+    from core import throttle
+
+    h = harness
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limits"):
+        monkeypatch.setattr(throttle, name, {})
+    monkeypatch.setattr(throttle, "_last_limit", 0.0)
+    active = throttle.note_quota(
+        {"error": {"type": "usage_limit_reached", "resets_in": 7200}},
+        provider=throttle.CHATGPT_PROVIDER)
+
+    def settings_for(model):
+        return SimpleNamespace(
+            agent_model=lambda _agent: model,
+            opencode_go_model=("deepseek/deepseek-v4.1-flash"
+                               if model.startswith("deepseek/") else ""),
+            opencode_go_api_base=(
+                "https://opencode.example.invalid/inference/go/openai/v1"),
+            orchestrator_model="",
+            browser_model=model,
+        )
+
+    monkeypatch.setattr(R, "get_settings", lambda: settings_for("chatgpt/gpt-5.4"))
+    original = deepcopy(h.stores.tracking.row)
+    result = _run(h)
+    assert result["result"] == "deferred" and result["reason"] == active.kind
+    assert h.stores.tracking.row == original
+    assert h.fake.requests == []
+
+    monkeypatch.setattr(
+        R, "get_settings",
+        lambda: settings_for("deepseek/deepseek-v4.1-flash"))
+    assert R._reader_eligible(h.stores.tracking.row)
+    h.fake.scripted = [_response('{"score":2,"reasoning":"fit"}')]
+    result = _run(h)
+    assert result.get("reason") != active.kind
+    assert len(h.fake.requests) == 1

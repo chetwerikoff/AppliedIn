@@ -23,6 +23,9 @@ def _isolate_credentials(monkeypatch, tmp_path):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
     monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    for name in ("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY",
+                 "APPLIEDIN_OPENCODE_GO_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
 
 def _settings(**overrides: str) -> Settings:
@@ -135,3 +138,35 @@ def test_login_reports_success_without_printing_the_token(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "succeeded" in out.lower()
     assert token not in out
+
+
+def test_go_configured_models_report_missing_key_once_and_clear_when_present(monkeypatch):
+    """A Go-selected setup has its own credential, separate from OpenAI/ChatGPT."""
+    go_model = "deepseek/deepseek-v4.1-flash"
+    settings = _settings(opencode_go_model=go_model, browser_model=go_model)
+    assert go_model in configured_models(settings)
+    assert missing_access(settings) == [
+        "OPENCODE_API_KEY is not set for OpenCode Go."]
+    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-go-key")
+    assert missing_access(settings) == []
+    # The key value itself never appears in the operator report.
+    assert "synthetic-go-key" not in " ".join(missing_access(settings))
+
+
+def test_go_per_stage_override_is_checked_without_changing_openai_reporting(
+        monkeypatch, tmp_path):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    settings = _settings(writer_model="deepseek/deepseek-v4.1-flash")
+    problems = missing_access(settings)
+    assert problems == ["OPENAI_API_KEY is not set."]
+    # A Go model is only recognized as Go through the configured/marked Go
+    # model setting or its explicit provider prefix.
+    problems = missing_access(_settings(
+        opencode_go_model="deepseek/deepseek-v4.1-flash",
+        orchestrator_model="openai/gpt-5-mini",
+        browser_model="chatgpt/gpt-6-luna",
+    ))
+    assert "OPENCODE_API_KEY is not set for OpenCode Go." in problems
+    assert "OPENAI_API_KEY is not set." in problems
+    assert "ChatGPT subscription is not signed in. Run ./appliedin login-chatgpt." in problems

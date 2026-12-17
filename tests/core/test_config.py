@@ -48,3 +48,47 @@ def test_the_environment_overrides_a_default(monkeypatch):
 def test_gated_is_the_default_so_nothing_applies_unasked():
     """The one default that must never drift: applying is opt-in."""
     assert Settings().apply_mode == "gated"
+
+
+def test_opencode_go_settings_are_additive_and_route_all_stage_defaults(monkeypatch):
+    """APPLIEDIN_* owns the Go model/base/effort while existing overrides win.
+
+    Setting the Go model switches the shared default (including the applier
+    mapper) without changing per-agent or orchestrator precedence or the key
+    surface. The shipped OpenAI default is pinned separately above.
+    """
+    go_model = "deepseek/deepseek-v4.1-flash"
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_MODEL", go_model)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_API_BASE",
+                       "https://opencode.example.invalid/inference/go/openai/v1")
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_REASONING_EFFORT", "high")
+    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-go-key-not-for-logs")
+
+    s = Settings()
+    assert s.opencode_go_model == go_model
+    assert s.opencode_go_api_base == (
+        "https://opencode.example.invalid/inference/go/openai/v1")
+    assert s.opencode_go_reasoning_effort == "high"
+    assert s.llm_model == go_model
+    assert s.litellm_model == go_model
+    assert s.agent_model("") == go_model
+    assert s.agent_model("scorer") == go_model
+    assert "synthetic-go-key-not-for-logs" not in repr(s)
+    assert "synthetic-go-key-not-for-logs" not in str(s.model_dump())
+
+    explicit = Settings(orchestrator_model="chatgpt/gpt-6-luna",
+                        tailor_model="openai/gpt-5-mini")
+    assert explicit.litellm_model == "chatgpt/gpt-6-luna"
+    assert explicit.agent_model("") == "chatgpt/gpt-6-luna"
+    assert explicit.agent_model("tailor") == "openai/gpt-5-mini"
+
+
+def test_opencode_go_defaults_keep_openai_until_selected(monkeypatch):
+    monkeypatch.delenv("APPLIEDIN_OPENCODE_GO_MODEL", raising=False)
+    monkeypatch.delenv("APPLIEDIN_OPENCODE_GO_API_BASE", raising=False)
+    monkeypatch.delenv("APPLIEDIN_OPENCODE_GO_REASONING_EFFORT", raising=False)
+    s = Settings()
+    assert s.opencode_go_model == ""
+    assert s.opencode_go_api_base == "https://opencode.ai/inference/go/openai/v1"
+    assert s.opencode_go_reasoning_effort == ""
+    assert s.llm_model == "openai/gpt-5-mini"

@@ -139,7 +139,13 @@ def provider_for(model: object = None, api_base: object = None,
         return CHATGPT_PROVIDER
     go_model, go_base = _provider_config(settings)
     base = _normalize_base(api_base)
-    if base and go_base and base == _normalize_base(go_base):
+    expected_go_base = _normalize_base(go_base)
+    # LiteLLM's logging callbacks record the complete endpoint URL (for
+    # example ".../v1/chat/completions") as litellm_params.api_base, while
+    # caller-facing routing passes the configured base.
+    if base and expected_go_base and (
+            base == expected_go_base
+            or base.startswith(expected_go_base + "/")):
         return GO_PROVIDER
     if (not base and go_base and _go_model_name(name, go_model)):
         return GO_PROVIDER
@@ -534,11 +540,28 @@ def install() -> None:
         return
 
     def _call_provider(kwargs: dict, model=None) -> str:
+        # Callbacks receive litellm's logging record, not the caller kwargs:
+        # the route prefix is stripped from "model" and api_base lives under
+        # "litellm_params". Restore the route prefix from custom_llm_provider so
+        # the provider key matches the request gates instead of falling back to
+        # "openai" for ChatGPT and Go alike.
         kwargs = kwargs or {}
-        return provider_for(
-            model=kwargs.get("model") or model,
-            api_base=kwargs.get("api_base") or kwargs.get("base_url"),
-        )
+        params = kwargs.get("litellm_params")
+        params = params if isinstance(params, dict) else {}
+        api_base = (kwargs.get("api_base") or kwargs.get("base_url")
+                    or params.get("api_base") or params.get("base_url"))
+        route = kwargs.get("model") or model
+        explicit = kwargs.get("custom_llm_provider")
+        if not (isinstance(explicit, str) and explicit.strip()):
+            explicit = params.get("custom_llm_provider")
+        if isinstance(explicit, str) and explicit.strip():
+            prefix = explicit.strip().lower()
+            text = str(route or "").strip()
+            if not text:
+                route = prefix
+            elif not text.lower().startswith(prefix + "/"):
+                route = f"{prefix}/{text}"
+        return provider_for(model=route, api_base=api_base)
 
     class _Brake(CustomLogger):
         def log_pre_api_call(self, model, messages, kwargs):  # noqa: ANN001, ANN201, ARG002

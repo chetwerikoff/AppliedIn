@@ -245,16 +245,13 @@ def _resolved_base(args: tuple, kwargs: dict) -> Any:
     return base
 
 
+def _request_provider(args: tuple, kwargs: dict) -> str:
+    return throttle.provider_for(model=_model_string(args, kwargs),
+                                 api_base=_resolved_base(args, kwargs))
+
+
 def _is_go_endpoint_request(args: tuple, kwargs: dict) -> bool:
-    _, go_base, _ = _go_config()
-    base = _resolved_base(args, kwargs)
-    if not base:
-        model = _model_string(args, kwargs)
-        go_model, _, _ = _go_config()
-        if _is_go_model(model, go_model):
-            base = go_base
-    return bool(go_base and base
-                and _normalize_base(base) == _normalize_base(go_base))
+    return _request_provider(args, kwargs) == throttle.GO_PROVIDER
 
 
 def _configure_go_request(args: tuple, kwargs: dict) -> dict:
@@ -365,6 +362,7 @@ _IN_COMPLETION = ContextVar("appliedin_completion_boundary", default=False)
 # Hooks live on shared LiteLLM HTTP clients. Only a request that entered the
 # wrapper with ChatGPT/Go (or its nested adapter call) may pass through them.
 _OBSERVE_QUOTA = ContextVar("appliedin_observe_quota", default=False)
+_REQUEST_PROVIDER = ContextVar("appliedin_request_provider", default=None)
 _HOOK_LOCK = threading.Lock()
 
 
@@ -376,22 +374,24 @@ class _QuotaStop(BaseException):
 
 def _request_gate(request):
     if _IN_COMPLETION.get() and _OBSERVE_QUOTA.get():
+        provider = _REQUEST_PROVIDER.get()
         try:
             if throttle.fail_fast():
-                throttle.admit_now()
+                throttle.admit_now(provider)
             else:
-                throttle.wait()
+                throttle.wait(provider)
         except (throttle.QuotaUnavailable, throttle.CooldownUnavailable) as exc:
             raise _QuotaStop(exc) from None
 
 
 async def _async_request_gate(request):
     if _IN_COMPLETION.get() and _OBSERVE_QUOTA.get():
+        provider = _REQUEST_PROVIDER.get()
         try:
             if throttle.fail_fast():
-                throttle.admit_now()
+                throttle.admit_now(provider)
             else:
-                await throttle.wait_async()
+                await throttle.wait_async(provider)
         except (throttle.QuotaUnavailable, throttle.CooldownUnavailable) as exc:
             raise _QuotaStop(exc) from None
 
@@ -399,24 +399,25 @@ async def _async_request_gate(request):
 _RESPONSE_QUOTA = "appliedin.quota_outcome"
 
 
-def _observe_response_quota(response, payload):
+def _observe_response_quota(response, payload, provider=None):
     # One response is one failure identity. A duplicate hook delivery cannot
     # convert its relative reset again, even after the original episode expired.
     with _HOOK_LOCK:
         previous = response.extensions.get(_RESPONSE_QUOTA)
         if previous is not None:
-            return throttle.quota_error() or previous
+            return throttle.quota_error(provider) or previous
         if throttle.is_go_quota(payload):
             outcome = throttle.note_quota(
-                payload, headers=getattr(response, "headers", None))
+                payload, headers=getattr(response, "headers", None),
+                provider=provider)
         else:
-            outcome = throttle.note_quota(payload)
+            outcome = throttle.note_quota(payload, provider=provider)
         if outcome is not None:
             response.extensions[_RESPONSE_QUOTA] = outcome
         return outcome
 
 
-def _observe_sse_frame(response, decoder, frame):
+def _observe_sse_frame(response, decoder, frame, provider=None):
     # Observe the same complete decoded SSE events the pinned Responses
     # iterator would consume, before it transforms/logs response.failed/error.
     for event in decoder.iter_bytes(iter((frame,))):
@@ -435,13 +436,13 @@ def _observe_sse_frame(response, decoder, frame):
                     and error.get("type") in ("usage_limit_reached",
                                               "GoUsageLimitError")):
                 continue
-        outcome = _observe_response_quota(response, data)
+        outcome = _observe_response_quota(response, data, provider)
         if outcome is not None:
             return outcome
     return None
 
 
-def _observe_stream(response, *, asynchronous):
+def _observe_stream(response, *, asynchronous, provider=None):
     # HTTPX response hooks can modify each response. Wrap only this response's
     # decoded byte iterator, not any third-party class/module or global retry
     # policy. LiteLLM 1.92's Responses iterator uses OpenAI's SSEDecoder on
@@ -455,7 +456,7 @@ def _observe_stream(response, *, asynchronous):
         async def aiter_bytes(*args, **kwargs):
             decoder = SSEDecoder()
             async for frame in decoder._aiter_chunks(original(*args, **kwargs)):
-                outcome = _observe_sse_frame(response, decoder, frame)
+                outcome = _observe_sse_frame(response, decoder, frame, provider)
                 if outcome is not None:
                     await response.aclose()
                     raise _QuotaStop(outcome) from None
@@ -468,7 +469,7 @@ def _observe_stream(response, *, asynchronous):
         def iter_bytes(*args, **kwargs):
             decoder = SSEDecoder()
             for frame in decoder._iter_chunks(original(*args, **kwargs)):
-                outcome = _observe_sse_frame(response, decoder, frame)
+                outcome = _observe_sse_frame(response, decoder, frame, provider)
                 if outcome is not None:
                     response.close()
                     raise _QuotaStop(outcome) from None
@@ -518,20 +519,21 @@ def _explicit_stream(result, args, kwargs, nested):
 def _response_quota(response):
     if not (_IN_COMPLETION.get() and _OBSERVE_QUOTA.get()):
         return
+    provider = _REQUEST_PROVIDER.get()
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
-        _observe_stream(response, asynchronous=False)
+        _observe_stream(response, asynchronous=False, provider=provider)
         return
     if response.status_code != 429:
         return
     try:
         response.read()
-        outcome = _observe_response_quota(response, response.json())
+        outcome = _observe_response_quota(response, response.json(), provider)
     except (ValueError, RuntimeError):
         outcome = None
     if outcome is None and throttle.fail_fast():
         # Mail can retry on a later poll. Publish the ordinary shared hold
         # but unwind before the adapter's Retry-After sleep or SDK retry.
-        throttle.note_rate_limit()
+        throttle.note_rate_limit(provider)
         outcome = throttle.CooldownUnavailable()
     if outcome is not None:
         response.close()
@@ -541,20 +543,21 @@ def _response_quota(response):
 async def _async_response_quota(response):
     if not (_IN_COMPLETION.get() and _OBSERVE_QUOTA.get()):
         return
+    provider = _REQUEST_PROVIDER.get()
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
-        _observe_stream(response, asynchronous=True)
+        _observe_stream(response, asynchronous=True, provider=provider)
         return
     if response.status_code != 429:
         return
     try:
         await response.aread()
-        outcome = _observe_response_quota(response, response.json())
+        outcome = _observe_response_quota(response, response.json(), provider)
     except (ValueError, RuntimeError):
         outcome = None
     if outcome is None and throttle.fail_fast():
         # Mail can retry on a later poll. Publish the ordinary shared hold
         # but unwind before the adapter's Retry-After sleep or SDK retry.
-        throttle.note_rate_limit()
+        throttle.note_rate_limit(provider)
         outcome = throttle.CooldownUnavailable()
     if outcome is not None:
         await response.aclose()
@@ -622,21 +625,24 @@ def _wrap_completion(original: Any) -> Any:
             nested = _IN_COMPLETION.get()
             token = _IN_COMPLETION.set(True)
             observe_token = None
+            provider_token = None
             try:
                 kwargs = _configure_go_request(args, kwargs)
+                provider = _request_provider(args, kwargs)
+                provider_token = _REQUEST_PROVIDER.set(provider)
                 observed = (_chatgpt_model(args, kwargs) is not None
                             or _is_go_endpoint_request(args, kwargs))
                 observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
-                        throttle.admit_now()
+                        throttle.admit_now(provider)
                         # Only mail defers to a later poll instead of an SDK retry.
                         kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
                     else:
-                        throttle.wait()
+                        throttle.wait(provider)
                     _prepare_attempt_hooks(args, kwargs, asynchronous=False)
                     if throttle.fail_fast():
-                        throttle.admit_now()
+                        throttle.admit_now(provider)
                 if not _chatgpt_nonstream(args, kwargs):
                     return _explicit_stream(original(*args, **kwargs), args, kwargs, nested)
                 forwarded = dict(kwargs)
@@ -651,6 +657,8 @@ def _wrap_completion(original: Any) -> Any:
                 _sanitize_auth_failure(exc, args, kwargs)
                 raise
             finally:
+                if provider_token is not None:
+                    _REQUEST_PROVIDER.reset(provider_token)
                 if observe_token is not None:
                     _OBSERVE_QUOTA.reset(observe_token)
                 _IN_COMPLETION.reset(token)
@@ -666,21 +674,24 @@ def _wrap_acompletion(original: Any) -> Any:
             nested = _IN_COMPLETION.get()
             token = _IN_COMPLETION.set(True)
             observe_token = None
+            provider_token = None
             try:
                 kwargs = _configure_go_request(args, kwargs)
+                provider = _request_provider(args, kwargs)
+                provider_token = _REQUEST_PROVIDER.set(provider)
                 observed = (_chatgpt_model(args, kwargs) is not None
                             or _is_go_endpoint_request(args, kwargs))
                 observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
-                        throttle.admit_now()
+                        throttle.admit_now(provider)
                         # Only mail defers to a later poll instead of an SDK retry.
                         kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
                     else:
-                        await throttle.wait_async()
+                        await throttle.wait_async(provider)
                     _prepare_attempt_hooks(args, kwargs, asynchronous=True)
                     if throttle.fail_fast():
-                        throttle.admit_now()
+                        throttle.admit_now(provider)
                 if not _chatgpt_nonstream(args, kwargs):
                     return _explicit_stream(await original(*args, **kwargs), args, kwargs, nested)
                 forwarded = dict(kwargs)
@@ -695,6 +706,8 @@ def _wrap_acompletion(original: Any) -> Any:
                 _sanitize_auth_failure(exc, args, kwargs)
                 raise
             finally:
+                if provider_token is not None:
+                    _REQUEST_PROVIDER.reset(provider_token)
                 if observe_token is not None:
                     _OBSERVE_QUOTA.reset(observe_token)
                 _IN_COMPLETION.reset(token)

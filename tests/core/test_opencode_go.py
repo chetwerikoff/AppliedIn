@@ -507,3 +507,263 @@ def test_go_quota_reset_validation_and_expiry(monkeypatch, clock, caplog):
     assert sum("model quota exhausted:" in rec.getMessage()
                for rec in caplog.records) == 2
     assert _PROVIDER_SENTINEL not in caplog.text
+
+
+def _chatgpt_completion_response(request):
+    events = [
+        {"type": "response.output_text.delta", "item_id": "msg_synthetic",
+         "output_index": 0, "content_index": 0, "delta": "ok"},
+        {"type": "response.completed", "response": {
+            "id": "resp_synthetic", "object": "response", "model": "gpt-5.4",
+            "created_at": 1, "status": "completed",
+            "output": [{"id": "msg_synthetic", "type": "message",
+                        "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "text": "ok",
+                                     "annotations": []}]}],
+            "error": None, "incomplete_details": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2,
+                      "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens_details": {"reasoning_tokens": 0}},
+        }},
+    ]
+    data = "".join("data: " + json.dumps(event) + "\r\n\r\n" for event in events)
+    return httpx.Response(200, request=request,
+                          headers={"Content-Type": "text/event-stream"},
+                          content=data.encode())
+
+
+def _cross_provider_transport(monkeypatch, tmp_path, *, hold, seen, plain=None):
+    from litellm.llms.chatgpt.authenticator import Authenticator
+
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    monkeypatch.setattr(Authenticator, "get_access_token",
+                        lambda self: "synthetic-token")
+    monkeypatch.setattr(Authenticator, "get_account_id",
+                        lambda self: "synthetic-account")
+    monkeypatch.setattr(Authenticator, "get_api_base",
+                        lambda self: "https://example.invalid/backend-api/codex")
+
+    def plain_rate_limit(request):
+        return httpx.Response(
+            429, request=request, headers={"Retry-After": "7"},
+            json={"error": {"type": "rate_limit_error",
+                            "message": "synthetic rate limit"}})
+
+    def response(request):
+        seen.append(request.url.path)
+        path = request.url.path
+        if path == "/backend-api/codex/responses":
+            if hold == "chatgpt":
+                return httpx.Response(
+                    429, request=request, headers={"Retry-After": "7200"},
+                    json={"error": {"type": "usage_limit_reached",
+                                    "resets_in": 7200,
+                                    "message": _PROVIDER_SENTINEL}})
+            if plain == "chatgpt":
+                return plain_rate_limit(request)
+            return _chatgpt_completion_response(request)
+        if path.endswith("/chat/completions"):
+            if hold == "go":
+                return _go_quota_response(request)
+            if plain == "go":
+                return plain_rate_limit(request)
+            return httpx.Response(200, request=request, json=_completion_body())
+        raise AssertionError(f"unexpected URL {request.url}")
+
+    sync_client = httpx.Client(transport=httpx.MockTransport(response))
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(response))
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client",
+                        lambda self, *args, **kwargs: async_client)
+    sync_handler = HTTPHandler(client=sync_client)
+    async_handler = AsyncHTTPHandler()
+    monkeypatch.setattr(llm_http, "_get_httpx_client",
+                        lambda *args, **kwargs: sync_handler)
+    monkeypatch.setattr(llm_http, "get_async_httpx_client",
+                        lambda *args, **kwargs: async_handler)
+    return sync_client, async_client
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("hold", ["chatgpt", "go"])
+async def test_quota_hold_is_scoped_to_owning_provider(
+        monkeypatch, go_settings, clock, tmp_path, mode, hold):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    install()
+    seen = []
+    sync_client, async_client = _cross_provider_transport(
+        monkeypatch, tmp_path, hold=hold, seen=seen)
+    chatgpt_kwargs = {
+        "model": "chatgpt/gpt-5.4", "messages": _MESSAGES,
+        "api_base": "https://example.invalid/backend-api/codex",
+    }
+    go_kwargs = {"model": _GO_MODEL, "messages": _MESSAGES}
+    held_kwargs, other_kwargs = (
+        (chatgpt_kwargs, go_kwargs) if hold == "chatgpt"
+        else (go_kwargs, chatgpt_kwargs))
+    try:
+        if mode == "sync":
+            with pytest.raises(throttle.QuotaUnavailable):
+                litellm.completion(**held_kwargs)
+            assert len(seen) == 1
+            with pytest.raises(throttle.QuotaUnavailable):
+                litellm.completion(**held_kwargs)
+            assert len(seen) == 1
+            result = litellm.completion(**other_kwargs)
+        else:
+            with pytest.raises(throttle.QuotaUnavailable):
+                await litellm.acompletion(**held_kwargs)
+            assert len(seen) == 1
+            with pytest.raises(throttle.QuotaUnavailable):
+                await litellm.acompletion(**held_kwargs)
+            assert len(seen) == 1
+            result = await litellm.acompletion(**other_kwargs)
+        assert len(seen) == 2
+        assert result.choices[0].message.content == "ok"
+        if hold == "chatgpt":
+            assert throttle.quota_error(throttle.CHATGPT_PROVIDER) is not None
+            assert throttle.quota_error(throttle.GO_PROVIDER) is None
+        else:
+            assert throttle.quota_error(throttle.GO_PROVIDER) is not None
+            assert throttle.quota_error(throttle.CHATGPT_PROVIDER) is None
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("held", ["chatgpt", "opencode-go"])
+async def test_short_cooldown_is_scoped_to_owning_provider(
+        monkeypatch, go_settings, clock, tmp_path, mode, held):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    install()
+    seen = []
+    sync_client, async_client = _cross_provider_transport(
+        monkeypatch, tmp_path, hold="none", seen=seen)
+    other = "opencode-go" if held == "chatgpt" else "chatgpt"
+    try:
+        assert throttle.note_rate_limit(held) == 4.0
+        assert throttle.note_rate_limit(held) == 8.0
+        assert throttle.holding(held)
+        assert not throttle.holding(other)
+        with pytest.raises(throttle.CooldownUnavailable):
+            throttle.admit_now(held)
+        throttle.admit_now(other)
+        if other == "opencode-go":
+            if mode == "sync":
+                result = litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+            else:
+                result = await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+        else:
+            kwargs = {
+                "model": "chatgpt/gpt-5.4", "messages": _MESSAGES,
+                "api_base": "https://example.invalid/backend-api/codex",
+            }
+            if mode == "sync":
+                result = litellm.completion(**kwargs)
+            else:
+                result = await litellm.acompletion(**kwargs)
+        assert result.choices[0].message.content == "ok"
+        assert len(seen) == 1
+        assert clock.waits == []
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+@pytest.mark.parametrize("limited", ["chatgpt", "go"])
+async def test_plain_rate_limit_callback_records_owning_provider_only(
+        monkeypatch, go_settings, clock, tmp_path, mode, limited):
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    throttle.install()
+    install()
+    seen = []
+    sync_client, async_client = _cross_provider_transport(
+        monkeypatch, tmp_path, hold="none", plain=limited, seen=seen)
+    held = (throttle.CHATGPT_PROVIDER if limited == "chatgpt"
+            else throttle.GO_PROVIDER)
+    other = (throttle.GO_PROVIDER if limited == "chatgpt"
+             else throttle.CHATGPT_PROVIDER)
+    kwargs = (
+        {"model": "chatgpt/gpt-5.4", "messages": _MESSAGES,
+         "api_base": "https://example.invalid/backend-api/codex"}
+        if limited == "chatgpt"
+        else {"model": _GO_MODEL, "messages": _MESSAGES}
+    )
+    try:
+        if mode == "sync":
+            with pytest.raises(litellm.RateLimitError):
+                litellm.completion(**kwargs)
+        else:
+            with pytest.raises(litellm.RateLimitError):
+                await litellm.acompletion(**kwargs)
+        assert throttle.holding(held)
+        assert not throttle.holding(other)
+        state = throttle.state()
+        assert state["providers"][held]["kind"] == "rate_limit"
+        assert state["providers"].get(other, {}).get("kind") is None
+        assert len(seen) == 1
+    finally:
+        sync_client.close()
+        await async_client.aclose()
+
+
+def test_reply_classifier_checks_its_own_model_provider(
+        monkeypatch, go_settings):
+    monkeypatch.setattr(llm_access, "missing_access", lambda _settings: [])
+    calls = []
+
+    def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(
+            message=SimpleNamespace(content="assessment"))])
+
+    monkeypatch.setattr(litellm, "completion", completion)
+    throttle.note_quota(
+        {"error": {"type": "usage_limit_reached", "resets_in": 7200}},
+        provider=throttle.CHATGPT_PROVIDER)
+    assert reply_classifier.classify("Synthetic recruiter reply") == "assessment"
+    assert len(calls) == 1 and calls[0]["model"] == _GO_MODEL
+
+    calls.clear()
+    monkeypatch.setenv("APPLIEDIN_ORCHESTRATOR_MODEL", "chatgpt/gpt-5.4")
+    config.get_settings.cache_clear()
+    assert reply_classifier.classify("Synthetic recruiter reply") == "unclassified"
+    assert calls == []
+
+
+def test_state_reports_provider_holds_and_ignores_unused_provider_top_level(
+        monkeypatch, go_settings, clock):
+    payload = {"error": {"type": "usage_limit_reached", "resets_in": 7200}}
+    chatgpt = throttle.note_quota(payload, provider=throttle.CHATGPT_PROVIDER)
+    state = throttle.state()
+    assert not state["cooling_down"] and state["kind"] is None
+    assert state["limited_until"] is None
+    assert state["providers"]["chatgpt"]["kind"] == "usage_limit_reached"
+    assert state["providers"]["chatgpt"]["limited_until"] == chatgpt.limited_until
+    assert state["providers"][throttle.GO_PROVIDER]["kind"] is None
+
+    go = throttle.note_quota(_GO_QUOTA_BODY, headers=_GO_QUOTA_HEADERS,
+                             provider=throttle.GO_PROVIDER)
+    state = throttle.state()
+    assert state["cooling_down"] and state["kind"] == "usage_limit_reached"
+    assert state["limited_until"] == max(chatgpt.deadline, go.deadline).isoformat()
+    assert state["providers"]["chatgpt"]["limited_until"] == chatgpt.limited_until
+    assert state["providers"][throttle.GO_PROVIDER]["kind"] == "usage_limit_reached"
+    assert state["providers"][throttle.GO_PROVIDER]["limited_until"] == go.limited_until
+
+
+def test_state_top_level_ignores_unused_go_hold_with_chatgpt_stages(
+        monkeypatch, clock):
+    monkeypatch.setenv("APPLIEDIN_ORCHESTRATOR_MODEL", "chatgpt/gpt-5.4")
+    config.get_settings.cache_clear()
+    go = throttle.note_quota(_GO_QUOTA_BODY, headers=_GO_QUOTA_HEADERS,
+                             provider=throttle.GO_PROVIDER)
+    state = throttle.state()
+    assert not state["cooling_down"] and state["kind"] is None
+    assert state["limited_until"] is None
+    assert state["providers"][throttle.GO_PROVIDER]["kind"] == "usage_limit_reached"
+    assert state["providers"][throttle.GO_PROVIDER]["limited_until"] == go.limited_until

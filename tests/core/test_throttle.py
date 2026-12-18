@@ -52,6 +52,12 @@ def _has_reset(value):
 @pytest.fixture
 def quota_adapter(monkeypatch, tmp_path, request):
     mode = getattr(request, "param", "http")
+    from core import config
+
+    # The ChatGPT route is a configured stage here, so /stats top-level state
+    # is expected to report its hold (unused providers are checked separately).
+    monkeypatch.setenv("APPLIEDIN_ORCHESTRATOR_MODEL", _KWARGS["model"])
+    config.get_settings.cache_clear()
     install()
     trace = []
     dispatches = []
@@ -119,10 +125,10 @@ def quota_adapter(monkeypatch, tmp_path, request):
 
     observe_quota = throttle.note_quota
 
-    def probe_quota(payload):
+    def probe_quota(payload, headers=None, provider=None):
         observed_at.append(throttle.time.time())
         trace.append(("HTTP response hook", _has_reset(payload)))
-        return observe_quota(payload)
+        return observe_quota(payload, headers=headers, provider=provider)
 
     monkeypatch.setattr(throttle, "note_quota", probe_quota)
 
@@ -217,6 +223,7 @@ def quota_adapter(monkeypatch, tmp_path, request):
     finally:
         sync_client.close()
         asyncio.run(async_client.aclose())
+        config.get_settings.cache_clear()
 
 
 def test_sync_quota_error_does_not_dispatch_again(quota_adapter):

@@ -1642,10 +1642,19 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     """Guarded title, text, posting_guard and provenance for a posting."""
     if not _valid_reader_url(url):
         return _guarded("", "", source_required=True)
-    parsed = _api_url(url) if kind == "manual_intake" else None
-    workday_intake = bool(parsed and parsed[0] == "workday")
+    api_vendor = _api_url(url)
+    workday_intake = bool(
+        kind == "manual_intake" and api_vendor and api_vendor[0] == "workday")
     api_ats = (_from_new_ats(url, manual_intake=True) if workday_intake
                else _from_new_ats(url))
+    smartrecruiters_record_required = bool(
+        api_vendor and api_vendor[0] == "smartrecruiters" and api_ats is None)
+
+    def keep_refusal(meta: dict) -> dict:
+        if smartrecruiters_record_required:
+            meta["_smartrecruiters_native_record_required"] = True
+        return meta
+
     if api_ats is not None:
         if (workday_intake and not api_ats.get("native_record_identity")
                 and not is_removal_notice(api_ats["text"])):
@@ -1669,7 +1678,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if kind == "manual_intake":
         detail = _workable_detail_fallback(url)
         if detail is not None:
-            return detail
+            return keep_refusal(detail)
         # Intake selects optional HTTP evidence, not a new browser session
         # kind. Preserve JD read-race handling and Stop-session cleanup.
         kind = "jd"
@@ -1680,7 +1689,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             page_read = _get(url, {})
             if page_read is not None and _same_posting_url(url, page_read[1]):
                 _native_page_identity(url, proof, page_read[0])
-        return _public_ats(ats)
+        return keep_refusal(_public_ats(ats))
     from discovery.resolver import BROWSER_HEADERS
 
     workday_page = _workday_http_page(url) if workday_intake else None
@@ -1699,17 +1708,18 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             # A newly flagged short ATS read must not be dropped just
             # because the slower fallback failed to fetch a longer JD.
             if ats:
-                return _public_ats(ats)
+                return keep_refusal(_public_ats(ats))
             raise
         if seen is None:
-            return _public_ats(ats) or _guarded("", "", source_required=True)
+            return keep_refusal(
+                _public_ats(ats) or _guarded("", "", source_required=True))
         if ats:
             selected = _ashby_selected_text(seen["text"], ats, url)
             merged = pg.merge(selected, seen["posting_guard"], ats["posting_guard"])
             seen.update(merged)
             if ats.get("native_record_identity"):
                 seen["native_record_identity"] = ats["native_record_identity"]
-        return seen
+        return keep_refusal(seen)
 
     # _get supplies the effective URL after redirects. Legacy synthetic
     # fetch stubs returning only HTML represent an exact URL response.
@@ -1725,7 +1735,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if same_source and not ats:
         embedded = _from_embedded_ats(url, html)
         if embedded is not None:
-            return _public_ats(embedded)
+            return keep_refusal(_public_ats(embedded))
     posting = _posting_page_metadata(html, url) if same_source else {}
     hit = _guarded(posting.get("title", ""), html, html_variants=[html], source_required=True,
                    source_complete=same_source)
@@ -1740,11 +1750,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     # a browser outage must not turn proven removal into perpetual deferral.
     if (is_removal_notice(hit["text"])
             and matched_source_witness({"jd_url": url}, hit)):
-        return hit
+        return keep_refusal(hit)
     if workday_intake and same_source:
         recovered = _workday_page_description(url, html, hit)
         if recovered is not None:
-            return recovered
+            return keep_refusal(recovered)
     if len(hit["text"]) < 400:
         try:
             seen = _from_chrome(url, kind)
@@ -1792,7 +1802,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         if same_source and "hidden_text_retained" not in hit["posting_guard"]["reasons"]:
             _native_page_identity(url, proof, html)
         hit["native_record_identity"] = proof
-    return hit
+    return keep_refusal(hit)
 
 
 def _workday_http_page(url: str) -> tuple[str, str, bool] | None:

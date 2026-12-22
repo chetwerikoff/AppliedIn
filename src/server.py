@@ -881,7 +881,9 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             if isinstance(observed_scripts, list):
                 proof["page_scripts"] = observed_scripts
     if (source and source["ats"] == "smartrecruiters"
-            and "hidden_text_retained" in (meta.get("posting_guard") or {}).get("reasons", [])):
+            and (meta.get("_smartrecruiters_native_record_required") is True
+                 or "hidden_text_retained" in
+                 (meta.get("posting_guard") or {}).get("reasons", []))):
         return "", ""
     native = source and source["ats"] in {"greenhouse", "ashby", "lever",
                                           "workable", "smartrecruiters"}

@@ -3289,15 +3289,20 @@ _SR_INVALID_CANONICAL = [
     pytest.param({"company_patch": {"name": ""}}, id="empty-company"),
     pytest.param({"record_patch": {"name": ""}}, id="empty-title"),
     pytest.param({"wrong_effective": True}, id="wrong-effective-api-url"),
-    pytest.param({"hidden": True, "page_employer": _SR_COMPANY_NAME,
-                  "page_title": _SR_TITLE}, id="hidden-text-retained"),
+    pytest.param({"hidden": True}, id="hidden-text-retained"),
 ]
 
 
 @pytest.mark.parametrize("invalid", _SR_INVALID_CANONICAL)
 def test_smartrecruiters_invalid_record_refuses_without_row(
         env, smartrecruiters_transport, invalid):
-    tr = smartrecruiters_transport(**invalid)
+    # The canonical page carries a complete valid JobPosting identity; a
+    # rejected record must still refuse intake rather than fall back to it.
+    options = {"page_employer": _SR_COMPANY_NAME, "page_title": _SR_TITLE}
+    options.update(invalid)
+    tr = smartrecruiters_transport(**options)
+    assert server._manual_posting_identity(_SR_CANONICAL) == (
+        _SR_COMPANY_NAME, _SR_TITLE)
     result = _apply(env, _SR_CANONICAL).json()
     assert result == {"ok": False, "error": "posting_identity_unresolved"}
     assert not env.tracking.rows

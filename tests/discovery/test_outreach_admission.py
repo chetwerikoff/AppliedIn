@@ -25,7 +25,7 @@ def source(tmp_path, *, reason="no_openings", seen=NOW, enabled=True):
         "source": "synthetic", "reason": reason,
         "seen_at": seen.isoformat(),
         "next_check": (NOW + timedelta(days=1)).isoformat(),
-        "expires": (NOW + timedelta(days=30)).isoformat(),
+        "expires": (seen + timedelta(days=30)).isoformat(),
     }
     ledger.data["deals"][KEY] = {
         "status": "pending", "reason": reason, "source": "synthetic",

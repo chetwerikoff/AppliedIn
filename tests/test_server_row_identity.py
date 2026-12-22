@@ -3086,3 +3086,253 @@ def test_changed_repost_without_valid_release_evidence_stays_exhausted(reader_re
         assert after[field] == before[field]
     assert not case.env.reader_eligible(after)
     assert len(case.env.tracking.rows) == 1 and case.env.runs == case.runs
+
+
+# #481: SmartRecruiters native intake binds the record-owned employer/title and
+# maps one-click publication links to the canonical numeric posting before
+# existing-role lookup. All endpoints and employers below are synthetic.
+_SR_COMPANY = "example-co"
+_SR_COMPANY_NAME = "Synthetic Example Corp"
+_SR_TITLE = "Synthetic Platform Engineer"
+_SR_ID = "4242"
+_SR_UUID = "11111111-2222-4333-8444-555555555555"
+_SR_CANONICAL = (
+    f"https://jobs.smartrecruiters.com/{_SR_COMPANY}/{_SR_ID}-synthetic-role")
+_SR_ONECLICK = (
+    f"https://jobs.smartrecruiters.com/oneclick-ui/company/{_SR_COMPANY}"
+    f"/publication/{_SR_UUID}")
+_SR_API_ID = (
+    f"https://api.smartrecruiters.com/v1/companies/{_SR_COMPANY}/postings/{_SR_ID}")
+_SR_API_UUID = (
+    f"https://api.smartrecruiters.com/v1/companies/{_SR_COMPANY}/postings/{_SR_UUID}")
+
+
+@pytest.fixture
+def smartrecruiters_transport(env, monkeypatch):
+    import httpx
+
+    def install(*, record_patch=None, company_patch=None, job_ad_patch=None,
+                hidden=False, wrong_effective=False, redirected=False,
+                api_status=200, page_employer="", page_title="", page_status=200):
+        fragment = f"<p>{JD_TEXT}</p>"
+        if hidden:
+            fragment += '<div style="display:none">Synthetic concealed fixture words</div>'
+        company = {"identifier": _SR_COMPANY, "name": _SR_COMPANY_NAME}
+        company.update(company_patch or {})
+        record = {
+            "id": _SR_ID,
+            "uuid": _SR_UUID,
+            "name": _SR_TITLE,
+            "active": True,
+            "postingUrl": _SR_CANONICAL,
+            "company": company,
+            "jobAd": {"sections": {"jobDescription": {"text": fragment}}},
+        }
+        record.update(record_patch or {})
+        if job_ad_patch:
+            record["jobAd"] = {**(record.get("jobAd") or {}), **job_ad_patch}
+        page = "<html><head><title>Application Form</title>"
+        if page_employer or page_title:
+            posting = {
+                "@type": "JobPosting", "url": _SR_CANONICAL,
+                "hiringOrganization": {"name": page_employer},
+                "title": page_title,
+            }
+            page += ('<script type="application/ld+json">'
+                     + json.dumps(posting) + "</script>")
+        page += f"</head><body><h1>Application Form</h1><p>{JD_TEXT}</p></body></html>"
+        endpoints = {_SR_API_ID, _SR_API_UUID}
+        requests = []
+
+        def respond(request):
+            requested = str(request.url)
+            requests.append(requested)
+            if requested in endpoints:
+                if redirected:
+                    return httpx.Response(
+                        302, headers={"location": (
+                            "https://api.smartrecruiters.com/v1/companies/"
+                            "other-co/postings/9999")})
+                if api_status != 200:
+                    return httpx.Response(api_status, json={"error": "synthetic"})
+                return httpx.Response(200, json=deepcopy(record))
+            if requested == _SR_CANONICAL:
+                if page_status != 200:
+                    return httpx.Response(page_status, text="not found")
+                return httpx.Response(200, text=page)
+            pytest.fail(f"unexpected synthetic SmartRecruiters request: {requested}")
+
+        def effective_context(response):
+            if wrong_effective and str(response.url) in endpoints:
+                response.request = httpx.Request(
+                    "GET", "https://api.smartrecruiters.com/v1/companies/"
+                           "other-co/postings/9999")
+
+        transport = httpx.MockTransport(respond)
+        monkeypatch.setattr(jd, "httpx", SimpleNamespace(
+            Client=lambda **kwargs: httpx.Client(
+                transport=transport,
+                event_hooks={"response": [effective_context]}, **kwargs),
+            HTTPError=httpx.HTTPError))
+        monkeypatch.setattr(jd, "fetch_jd_meta", _REAL_FETCH_JD_META)
+        monkeypatch.setattr(jd, "_get", _REAL_GET)
+        monkeypatch.setattr(jd, "_from_chrome",
+                            lambda *a, **kw: pytest.fail("no browser for native API"))
+        return SimpleNamespace(requests=requests, record=record)
+
+    return install
+
+
+def test_smartrecruiters_canonical_record_binds_company_and_title(
+        env, smartrecruiters_transport):
+    tr = smartrecruiters_transport()
+    meta = jd.fetch_jd_meta(_SR_CANONICAL)
+    assert tr.requests == [_SR_API_ID]
+    assert meta["source_kind"] == "ats_html"
+    assert meta["source_url"] == _SR_CANONICAL
+    assert meta["posting_guard"]["source_verified"] is True
+    assert "hidden_text_retained" not in meta["posting_guard"]["reasons"]
+    assert meta["native_record_identity"] == {
+        "source_url": _SR_CANONICAL,
+        "company": _SR_COMPANY_NAME,
+        "title": _SR_TITLE,
+    }
+    assert server._manual_intake_identity(_SR_CANONICAL, meta) == (
+        _SR_COMPANY_NAME, _SR_TITLE)
+
+    tr.requests.clear()
+    result = _apply(env, _SR_CANONICAL, company="Unrelated Body Employer",
+                    title="Untrusted Body Title").json()
+    assert result["ok"] is True
+    assert result["company"] == _SR_COMPANY_NAME
+    assert result["title"] == _SR_TITLE
+    pk = result["pk"]
+    row = env.tracking.rows[pk]
+    assert row["company"] == _SR_COMPANY_NAME
+    assert row["title"] == _SR_TITLE
+    assert row["ats"] == "smartrecruiters"
+    assert row["jd_url"] == _SR_CANONICAL
+    identity = server._manual_role_identity(_SR_CANONICAL)
+    assert row["job_id"] == identity["job_id"]
+    assert row["pk"] == make_pk(_SR_COMPANY_NAME, identity["job_id"])
+    assert row["posting_guard"]["source_verified"] is True
+    assert len(env.tracking.rows) == 1
+    assert env.runs == [pk]
+    assert tr.requests == [_SR_API_ID]
+
+
+@pytest.mark.parametrize("suffix", [
+    "", "/screening", "?dcr_ci=synthetic", "/screening?dcr_ci=synthetic",
+])
+def test_smartrecruiters_oneclick_resolves_same_pk_without_second_row(
+        env, smartrecruiters_transport, suffix):
+    tr = smartrecruiters_transport()
+    canonical = _apply(env, _SR_CANONICAL).json()
+    assert canonical["ok"] is True
+    pk = canonical["pk"]
+    tr.requests.clear()
+
+    result = _apply(env, _SR_ONECLICK + suffix).json()
+    assert result["ok"] is True
+    assert result["status"] == "existing"
+    assert result["pk"] == pk
+    assert result["company"] == _SR_COMPANY_NAME
+    assert result["title"] == _SR_TITLE
+    assert len(env.tracking.rows) == 1
+    assert env.tracking.rows[pk]["jd_url"] == _SR_CANONICAL
+    assert env.runs == [pk]
+    assert tr.requests == [_SR_API_UUID, _SR_API_ID]
+
+
+def test_smartrecruiters_oneclick_first_uses_canonical_pk(
+        env, smartrecruiters_transport):
+    tr = smartrecruiters_transport()
+    result = _apply(env, _SR_ONECLICK + "/screening?dcr_ci=synthetic").json()
+    assert result["ok"] is True
+    pk = result["pk"]
+    identity = server._manual_role_identity(_SR_CANONICAL)
+    assert pk == make_pk(_SR_COMPANY_NAME, identity["job_id"])
+    row = env.tracking.rows[pk]
+    assert row["jd_url"] == _SR_CANONICAL
+    assert row["company"] == _SR_COMPANY_NAME
+    assert row["title"] == _SR_TITLE
+    assert row["ats"] == "smartrecruiters"
+    assert len(env.tracking.rows) == 1
+    assert env.runs == [pk]
+    assert tr.requests == [_SR_API_UUID, _SR_API_ID]
+
+
+def test_smartrecruiters_oneclick_refuses_applied_canonical_duplicate(
+        env, smartrecruiters_transport):
+    tr = smartrecruiters_transport()
+    created = _apply(env, _SR_CANONICAL).json()
+    assert created["ok"] is True
+    pk = created["pk"]
+    env.tracking.rows[pk].update(
+        status="applied", confirmation_id="synthetic-confirmation")
+    before = deepcopy(env.tracking.rows)
+    tr.requests.clear()
+
+    result = _apply(env, _SR_ONECLICK + "/screening?dcr_ci=synthetic").json()
+    assert result == {"ok": False, "error": "duplicate_application"}
+    assert env.tracking.rows == before
+    assert len(env.tracking.rows) == 1
+    assert env.runs == [pk]
+    assert tr.requests == [_SR_API_UUID]
+
+
+_SR_INVALID_CANONICAL = [
+    pytest.param({"record_patch": {"id": "9999"}}, id="id-mismatch"),
+    pytest.param({"company_patch": {"identifier": "other-co"}},
+                 id="company-identifier-mismatch"),
+    pytest.param({"record_patch": {"active": False}}, id="inactive"),
+    pytest.param({"company_patch": {"name": ""}}, id="empty-company"),
+    pytest.param({"record_patch": {"name": ""}}, id="empty-title"),
+    pytest.param({"wrong_effective": True}, id="wrong-effective-api-url"),
+    pytest.param({"hidden": True}, id="hidden-text-retained"),
+]
+
+
+@pytest.mark.parametrize("invalid", _SR_INVALID_CANONICAL)
+def test_smartrecruiters_invalid_record_refuses_without_row(
+        env, smartrecruiters_transport, invalid):
+    # The canonical page carries a complete valid JobPosting identity; a
+    # rejected record must still refuse intake rather than fall back to it.
+    options = {"page_employer": _SR_COMPANY_NAME, "page_title": _SR_TITLE}
+    options.update(invalid)
+    tr = smartrecruiters_transport(**options)
+    assert server._manual_posting_identity(_SR_CANONICAL) == (
+        _SR_COMPANY_NAME, _SR_TITLE)
+    result = _apply(env, _SR_CANONICAL).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows
+    assert not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+    assert _SR_API_ID in tr.requests
+
+
+_SR_INVALID_ONECLICK = [
+    pytest.param({"record_patch": {"uuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}},
+                 id="uuid-mismatch"),
+    pytest.param({"company_patch": {"identifier": "other-co"}},
+                 id="company-identifier-mismatch"),
+    pytest.param({"record_patch": {"active": False}}, id="inactive"),
+    pytest.param({"company_patch": {"name": ""}}, id="empty-company"),
+    pytest.param({"record_patch": {"name": ""}}, id="empty-title"),
+    pytest.param({"wrong_effective": True}, id="wrong-effective-api-url"),
+    pytest.param({"redirected": True}, id="api-redirect"),
+]
+
+
+@pytest.mark.parametrize("invalid", _SR_INVALID_ONECLICK)
+def test_smartrecruiters_invalid_oneclick_record_refuses_without_row(
+        env, smartrecruiters_transport, invalid):
+    tr = smartrecruiters_transport(**invalid)
+    result = _apply(env, _SR_ONECLICK).json()
+    assert result == {"ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows
+    assert not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+    assert tr.requests == [_SR_API_UUID]

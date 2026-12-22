@@ -39,6 +39,8 @@ def test_port_is_resolved_before_install_even_for_an_existing_daemon(
 
 
 def test_failed_install_does_not_launch_a_daemon_with_a_broken_scanner(monkeypatch):
+    # Keep this clean-install test independent of a unit installed on the host.
+    monkeypatch.setattr(cli, "_unit_owner", lambda: "absent")
     monkeypatch.setattr(
         career_ops_setup, "ensure_checkout", Mock(side_effect=ValueError("missing"))
     )

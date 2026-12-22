@@ -416,6 +416,106 @@ def _site_name_of(url: str) -> str:
     return "" if _vendor_site_name(name, _OFFLINE_TLD(urlsplit(url).hostname or "").domain.casefold()) else name
 
 
+def _smartrecruiters_oneclick_parts(url: str) -> tuple[str, str] | None:
+    """Parse only the exact one-click publication-link shape and query."""
+    from urllib.parse import parse_qsl
+
+    try:
+        p = urlsplit(url)
+        if (p.scheme != "https" or p.hostname != "jobs.smartrecruiters.com"
+                or p.username is not None or p.password is not None
+                or p.port not in (None, 443) or p.fragment
+                or "%" in p.path or "\\" in p.path or "//" in p.path):
+            return None
+        path = p.path.strip("/")
+        parts = path.split("/") if path else []
+        if (len(parts) not in (5, 6)
+                or parts[:2] != ["oneclick-ui", "company"]
+                or parts[3] != "publication"
+                or not _ATS_TOKEN.fullmatch(parts[2])
+                or not re.fullmatch(
+                    r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                    parts[4])
+                or (len(parts) == 6 and parts[5] != "screening")):
+            return None
+        query = parse_qsl(p.query, keep_blank_values=True)
+        if len(query) > 1 or any(key != "dcr_ci" for key, _ in query):
+            return None
+    except ValueError:
+        return None
+    return parts[2], parts[4]
+
+
+def _smartrecruiters_record(payload: object, company: str, *,
+                            record_id: str = "",
+                            publication_uuid: str = "") -> dict | None:
+    """Validate record-owned identity independent of URL slug or caller input."""
+    if not isinstance(payload, dict):
+        return None
+    raw_id = payload.get("id")
+    if (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))
+            or not _ATS_TOKEN.fullmatch(str(raw_id))):
+        return None
+    rid = str(raw_id)
+    if record_id and rid != record_id:
+        return None
+    if publication_uuid:
+        uuid = payload.get("uuid")
+        if not isinstance(uuid, str) or uuid != publication_uuid:
+            return None
+    if payload.get("active") is not True:
+        return None
+    company_record = payload.get("company")
+    if (not isinstance(company_record, dict)
+            or company_record.get("identifier") != company):
+        return None
+    company_name, title = _posting_identity_pair(
+        company_record.get("name"), payload.get("name"))
+    if not company_name or not title:
+        return None
+    canonical = payload.get("postingUrl")
+    if not isinstance(canonical, str):
+        return None
+    parsed = _api_url(canonical)
+    if (not parsed or parsed[0] != "smartrecruiters"
+            or parsed[4].get("company") != company
+            or parsed[4].get("id") != rid):
+        return None
+    return {"id": rid, "company": company_name, "title": title,
+            "posting_url": canonical}
+
+
+def _smartrecruiters_canonical_url(url: str) -> str:
+    """Resolve a one-click publication link before any existing-role lookup."""
+    oneclick = _smartrecruiters_oneclick_parts(url)
+    if oneclick is None:
+        return url
+    company, publication = oneclick
+    endpoint = (f"https://api.smartrecruiters.com/v1/companies/{company}"
+                f"/postings/{publication}")
+    try:
+        with httpx.Client(timeout=8, follow_redirects=False) as client:
+            response = client.get(endpoint)
+        if response.status_code != 200:
+            return url
+        try:
+            bound = _same_posting_url(endpoint, str(response.url))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            bound = False
+        if not bound:
+            return url
+        payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return url
+    if _api_incomplete(payload):
+        return url
+    record = _smartrecruiters_record(payload, company,
+                                     publication_uuid=publication)
+    if record is None:
+        return url
+    return record["posting_url"]
+
+
 def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
     parsed = _api_url(url)
     if parsed is None:
@@ -534,19 +634,15 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
                          for x in sections]
             return _api_meta(original, position.findtext("name") or "", fragments)
         if vendor == "smartrecruiters":
-            if (not isinstance(payload, dict) or str(payload.get("id") or "") != identity["id"]):
+            record = _smartrecruiters_record(payload, identity["company"],
+                                             record_id=identity["id"])
+            if record is None:
                 return None
-            company = payload.get("company")
-            if (isinstance(company, dict)
-                    and company.get("identifier") not in (None, identity["company"])):
-                return None
-            canonical = payload.get("postingUrl")
-            if not canonical:
-                return None
-            p = urlsplit(str(canonical))
-            if (p.scheme != "https" or p.hostname != "jobs.smartrecruiters.com"
-                    or p.path.strip("/").split("/")[0] != identity["company"]
-                    or p.path.strip("/").split("/")[1].split("-")[0] != identity["id"]):
+            try:
+                bound = _same_posting_url(endpoint, str(response.url))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                bound = False
+            if not bound:
                 return None
             sections = payload.get("jobAd", {}).get("sections", {})
             required = sections.get("jobDescription", {}).get("text")
@@ -557,8 +653,19 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
                 value = sections.get(key, {}).get("text")
                 if value:
                     fragments.append(value)
-            return _api_meta(original, str(payload.get("name") or ""), fragments,
-                             company=company if isinstance(company, dict) else None)
+            result = _api_meta(original, record["title"], fragments,
+                               company=payload.get("company"))
+            if result is None:
+                return None
+            guard = result["posting_guard"]
+            if (guard.get("source_verified") is True
+                    and "hidden_text_retained" not in guard.get("reasons", [])):
+                result["native_record_identity"] = {
+                    "source_url": original,
+                    "company": record["company"],
+                    "title": record["title"],
+                }
+            return result
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, ET.ParseError):
         return None
     return None
@@ -1535,10 +1642,19 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     """Guarded title, text, posting_guard and provenance for a posting."""
     if not _valid_reader_url(url):
         return _guarded("", "", source_required=True)
-    parsed = _api_url(url) if kind == "manual_intake" else None
-    workday_intake = bool(parsed and parsed[0] == "workday")
+    api_vendor = _api_url(url)
+    workday_intake = bool(
+        kind == "manual_intake" and api_vendor and api_vendor[0] == "workday")
     api_ats = (_from_new_ats(url, manual_intake=True) if workday_intake
                else _from_new_ats(url))
+    smartrecruiters_record_required = bool(
+        api_vendor and api_vendor[0] == "smartrecruiters" and api_ats is None)
+
+    def keep_refusal(meta: dict) -> dict:
+        if smartrecruiters_record_required:
+            meta["_smartrecruiters_native_record_required"] = True
+        return meta
+
     if api_ats is not None:
         if (workday_intake and not api_ats.get("native_record_identity")
                 and not is_removal_notice(api_ats["text"])):
@@ -1562,7 +1678,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if kind == "manual_intake":
         detail = _workable_detail_fallback(url)
         if detail is not None:
-            return detail
+            return keep_refusal(detail)
         # Intake selects optional HTTP evidence, not a new browser session
         # kind. Preserve JD read-race handling and Stop-session cleanup.
         kind = "jd"
@@ -1573,7 +1689,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             page_read = _get(url, {})
             if page_read is not None and _same_posting_url(url, page_read[1]):
                 _native_page_identity(url, proof, page_read[0])
-        return _public_ats(ats)
+        return keep_refusal(_public_ats(ats))
     from discovery.resolver import BROWSER_HEADERS
 
     workday_page = _workday_http_page(url) if workday_intake else None
@@ -1592,17 +1708,18 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
             # A newly flagged short ATS read must not be dropped just
             # because the slower fallback failed to fetch a longer JD.
             if ats:
-                return _public_ats(ats)
+                return keep_refusal(_public_ats(ats))
             raise
         if seen is None:
-            return _public_ats(ats) or _guarded("", "", source_required=True)
+            return keep_refusal(
+                _public_ats(ats) or _guarded("", "", source_required=True))
         if ats:
             selected = _ashby_selected_text(seen["text"], ats, url)
             merged = pg.merge(selected, seen["posting_guard"], ats["posting_guard"])
             seen.update(merged)
             if ats.get("native_record_identity"):
                 seen["native_record_identity"] = ats["native_record_identity"]
-        return seen
+        return keep_refusal(seen)
 
     # _get supplies the effective URL after redirects. Legacy synthetic
     # fetch stubs returning only HTML represent an exact URL response.
@@ -1618,7 +1735,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     if same_source and not ats:
         embedded = _from_embedded_ats(url, html)
         if embedded is not None:
-            return _public_ats(embedded)
+            return keep_refusal(_public_ats(embedded))
     posting = _posting_page_metadata(html, url) if same_source else {}
     hit = _guarded(posting.get("title", ""), html, html_variants=[html], source_required=True,
                    source_complete=same_source)
@@ -1633,11 +1750,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
     # a browser outage must not turn proven removal into perpetual deferral.
     if (is_removal_notice(hit["text"])
             and matched_source_witness({"jd_url": url}, hit)):
-        return hit
+        return keep_refusal(hit)
     if workday_intake and same_source:
         recovered = _workday_page_description(url, html, hit)
         if recovered is not None:
-            return recovered
+            return keep_refusal(recovered)
     if len(hit["text"]) < 400:
         try:
             seen = _from_chrome(url, kind)
@@ -1685,7 +1802,7 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         if same_source and "hidden_text_retained" not in hit["posting_guard"]["reasons"]:
             _native_page_identity(url, proof, html)
         hit["native_record_identity"] = proof
-    return hit
+    return keep_refusal(hit)
 
 
 def _workday_http_page(url: str) -> tuple[str, str, bool] | None:

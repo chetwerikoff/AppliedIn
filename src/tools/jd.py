@@ -417,9 +417,7 @@ def _site_name_of(url: str) -> str:
 
 
 def _smartrecruiters_oneclick_parts(url: str) -> tuple[str, str] | None:
-    """Parse only the exact one-click publication-link shape and query."""
-    from urllib.parse import parse_qsl
-
+    """Parse only the exact one-click publication-link shape; ignore tracking query."""
     try:
         p = urlsplit(url)
         if (p.scheme != "https" or p.hostname != "jobs.smartrecruiters.com"
@@ -437,9 +435,6 @@ def _smartrecruiters_oneclick_parts(url: str) -> tuple[str, str] | None:
                     r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
                     parts[4])
                 or (len(parts) == 6 and parts[5] != "screening")):
-            return None
-        query = parse_qsl(p.query, keep_blank_values=True)
-        if len(query) > 1 or any(key != "dcr_ci" for key, _ in query):
             return None
     except ValueError:
         return None

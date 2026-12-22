@@ -3096,6 +3096,8 @@ _SR_COMPANY_NAME = "Synthetic Example Corp"
 _SR_TITLE = "Synthetic Platform Engineer"
 _SR_ID = "4242"
 _SR_UUID = "11111111-2222-4333-8444-555555555555"
+_SR_SID = "99999999-8888-4777-8666-555555555555"
+_SR_ONECLICK_QUERY = f"dcr_ci={_SR_COMPANY}&sid={_SR_SID}"
 _SR_CANONICAL = (
     f"https://jobs.smartrecruiters.com/{_SR_COMPANY}/{_SR_ID}-synthetic-role")
 _SR_ONECLICK = (
@@ -3222,7 +3224,16 @@ def test_smartrecruiters_canonical_record_binds_company_and_title(
 
 
 @pytest.mark.parametrize("suffix", [
-    "", "/screening", "?dcr_ci=synthetic", "/screening?dcr_ci=synthetic",
+    "",
+    "?dcr_ci=synthetic",
+    f"?{_SR_ONECLICK_QUERY}",
+    "?unknown=synthetic",
+    f"?{_SR_ONECLICK_QUERY}&unknown=synthetic",
+    "/screening",
+    "/screening?dcr_ci=synthetic",
+    f"/screening?{_SR_ONECLICK_QUERY}",
+    "/screening?unknown=synthetic",
+    f"/screening?{_SR_ONECLICK_QUERY}&unknown=synthetic",
 ])
 def test_smartrecruiters_oneclick_resolves_same_pk_without_second_row(
         env, smartrecruiters_transport, suffix):
@@ -3247,7 +3258,8 @@ def test_smartrecruiters_oneclick_resolves_same_pk_without_second_row(
 def test_smartrecruiters_oneclick_first_uses_canonical_pk(
         env, smartrecruiters_transport):
     tr = smartrecruiters_transport()
-    result = _apply(env, _SR_ONECLICK + "/screening?dcr_ci=synthetic").json()
+    result = _apply(
+        env, _SR_ONECLICK + "/screening?" + _SR_ONECLICK_QUERY).json()
     assert result["ok"] is True
     pk = result["pk"]
     identity = server._manual_role_identity(_SR_CANONICAL)
@@ -3273,7 +3285,8 @@ def test_smartrecruiters_oneclick_refuses_applied_canonical_duplicate(
     before = deepcopy(env.tracking.rows)
     tr.requests.clear()
 
-    result = _apply(env, _SR_ONECLICK + "/screening?dcr_ci=synthetic").json()
+    result = _apply(
+        env, _SR_ONECLICK + "/screening?" + _SR_ONECLICK_QUERY).json()
     assert result == {"ok": False, "error": "duplicate_application"}
     assert env.tracking.rows == before
     assert len(env.tracking.rows) == 1
@@ -3325,11 +3338,16 @@ _SR_INVALID_ONECLICK = [
 ]
 
 
+@pytest.mark.parametrize("suffix", [
+    "",
+    f"?{_SR_ONECLICK_QUERY}",
+    f"/screening?{_SR_ONECLICK_QUERY}",
+])
 @pytest.mark.parametrize("invalid", _SR_INVALID_ONECLICK)
 def test_smartrecruiters_invalid_oneclick_record_refuses_without_row(
-        env, smartrecruiters_transport, invalid):
+        env, smartrecruiters_transport, invalid, suffix):
     tr = smartrecruiters_transport(**invalid)
-    result = _apply(env, _SR_ONECLICK).json()
+    result = _apply(env, _SR_ONECLICK + suffix).json()
     assert result == {"ok": False, "error": "posting_identity_unresolved"}
     assert not env.tracking.rows
     assert not env.runs

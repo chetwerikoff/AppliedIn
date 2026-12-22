@@ -416,6 +416,106 @@ def _site_name_of(url: str) -> str:
     return "" if _vendor_site_name(name, _OFFLINE_TLD(urlsplit(url).hostname or "").domain.casefold()) else name
 
 
+def _smartrecruiters_oneclick_parts(url: str) -> tuple[str, str] | None:
+    """Parse only the exact one-click publication-link shape and query."""
+    from urllib.parse import parse_qsl
+
+    try:
+        p = urlsplit(url)
+        if (p.scheme != "https" or p.hostname != "jobs.smartrecruiters.com"
+                or p.username is not None or p.password is not None
+                or p.port not in (None, 443) or p.fragment
+                or "%" in p.path or "\\" in p.path or "//" in p.path):
+            return None
+        path = p.path.strip("/")
+        parts = path.split("/") if path else []
+        if (len(parts) not in (5, 6)
+                or parts[:2] != ["oneclick-ui", "company"]
+                or parts[3] != "publication"
+                or not _ATS_TOKEN.fullmatch(parts[2])
+                or not re.fullmatch(
+                    r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+                    parts[4])
+                or (len(parts) == 6 and parts[5] != "screening")):
+            return None
+        query = parse_qsl(p.query, keep_blank_values=True)
+        if len(query) > 1 or any(key != "dcr_ci" for key, _ in query):
+            return None
+    except ValueError:
+        return None
+    return parts[2], parts[4]
+
+
+def _smartrecruiters_record(payload: object, company: str, *,
+                            record_id: str = "",
+                            publication_uuid: str = "") -> dict | None:
+    """Validate record-owned identity independent of URL slug or caller input."""
+    if not isinstance(payload, dict):
+        return None
+    raw_id = payload.get("id")
+    if (isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))
+            or not _ATS_TOKEN.fullmatch(str(raw_id))):
+        return None
+    rid = str(raw_id)
+    if record_id and rid != record_id:
+        return None
+    if publication_uuid:
+        uuid = payload.get("uuid")
+        if not isinstance(uuid, str) or uuid != publication_uuid:
+            return None
+    if payload.get("active") is not True:
+        return None
+    company_record = payload.get("company")
+    if (not isinstance(company_record, dict)
+            or company_record.get("identifier") != company):
+        return None
+    company_name, title = _posting_identity_pair(
+        company_record.get("name"), payload.get("name"))
+    if not company_name or not title:
+        return None
+    canonical = payload.get("postingUrl")
+    if not isinstance(canonical, str):
+        return None
+    parsed = _api_url(canonical)
+    if (not parsed or parsed[0] != "smartrecruiters"
+            or parsed[4].get("company") != company
+            or parsed[4].get("id") != rid):
+        return None
+    return {"id": rid, "company": company_name, "title": title,
+            "posting_url": canonical}
+
+
+def _smartrecruiters_canonical_url(url: str) -> str:
+    """Resolve a one-click publication link before any existing-role lookup."""
+    oneclick = _smartrecruiters_oneclick_parts(url)
+    if oneclick is None:
+        return url
+    company, publication = oneclick
+    endpoint = (f"https://api.smartrecruiters.com/v1/companies/{company}"
+                f"/postings/{publication}")
+    try:
+        with httpx.Client(timeout=8, follow_redirects=False) as client:
+            response = client.get(endpoint)
+        if response.status_code != 200:
+            return url
+        try:
+            bound = _same_posting_url(endpoint, str(response.url))
+        except (AttributeError, RuntimeError, TypeError, ValueError):
+            bound = False
+        if not bound:
+            return url
+        payload = response.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return url
+    if _api_incomplete(payload):
+        return url
+    record = _smartrecruiters_record(payload, company,
+                                     publication_uuid=publication)
+    if record is None:
+        return url
+    return record["posting_url"]
+
+
 def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
     parsed = _api_url(url)
     if parsed is None:
@@ -534,19 +634,15 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
                          for x in sections]
             return _api_meta(original, position.findtext("name") or "", fragments)
         if vendor == "smartrecruiters":
-            if (not isinstance(payload, dict) or str(payload.get("id") or "") != identity["id"]):
+            record = _smartrecruiters_record(payload, identity["company"],
+                                             record_id=identity["id"])
+            if record is None:
                 return None
-            company = payload.get("company")
-            if (isinstance(company, dict)
-                    and company.get("identifier") not in (None, identity["company"])):
-                return None
-            canonical = payload.get("postingUrl")
-            if not canonical:
-                return None
-            p = urlsplit(str(canonical))
-            if (p.scheme != "https" or p.hostname != "jobs.smartrecruiters.com"
-                    or p.path.strip("/").split("/")[0] != identity["company"]
-                    or p.path.strip("/").split("/")[1].split("-")[0] != identity["id"]):
+            try:
+                bound = _same_posting_url(endpoint, str(response.url))
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                bound = False
+            if not bound:
                 return None
             sections = payload.get("jobAd", {}).get("sections", {})
             required = sections.get("jobDescription", {}).get("text")
@@ -557,8 +653,19 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
                 value = sections.get(key, {}).get("text")
                 if value:
                     fragments.append(value)
-            return _api_meta(original, str(payload.get("name") or ""), fragments,
-                             company=company if isinstance(company, dict) else None)
+            result = _api_meta(original, record["title"], fragments,
+                               company=payload.get("company"))
+            if result is None:
+                return None
+            guard = result["posting_guard"]
+            if (guard.get("source_verified") is True
+                    and "hidden_text_retained" not in guard.get("reasons", [])):
+                result["native_record_identity"] = {
+                    "source_url": original,
+                    "company": record["company"],
+                    "title": record["title"],
+                }
+            return result
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, ET.ParseError):
         return None
     return None

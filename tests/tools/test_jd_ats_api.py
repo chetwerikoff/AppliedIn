@@ -22,11 +22,12 @@ WORKABLE_ENDPOINT = (
 
 
 class Response:
-    def __init__(self, payload, status_code=200, headers=None):
+    def __init__(self, payload, status_code=200, headers=None, url=""):
         self.payload = payload
         self.text = payload if isinstance(payload, str) else ""
         self.status_code = status_code
         self.headers = headers or {}
+        self.url = url
 
     def json(self):
         return self.payload
@@ -47,7 +48,7 @@ class Client:
 
     def get(self, url):
         self.seen.append(url)
-        return Response(self.payload, self.status_code, self.headers)
+        return Response(self.payload, self.status_code, self.headers, url=url)
 
 
 class Clock:
@@ -99,9 +100,10 @@ def _positive_bypass(monkeypatch, payload, url):
      f"<jobDescriptions><jobDescription><![CDATA[{HTML}]]></jobDescription></jobDescriptions>"
      "</position></workzag-jobs>", "Platform Engineer"),
     (SMARTRECRUITERS_URL,
-     {"id": "123", "name": "Platform Engineer",
+     {"id": "123", "uuid": "11111111-2222-4333-8444-555555555555",
+      "name": "Platform Engineer", "active": True,
       "postingUrl": "https://jobs.smartrecruiters.com/example-co/123-platform-engineer",
-      "company": {"identifier": "example-co"},
+      "company": {"identifier": "example-co", "name": "Example Co"},
       "jobAd": {"sections": {"jobDescription": {"text": HTML}}}},
      "Platform Engineer"),
 ])
@@ -241,9 +243,10 @@ def test_personio_intro_only_or_duplicate_id_misses(monkeypatch):
 
 def test_smartrecruiters_keeps_role_sections_not_company_intro(monkeypatch):
     payload = {
-        "id": "123", "name": "Platform Engineer",
+        "id": "123", "uuid": "11111111-2222-4333-8444-555555555555",
+        "name": "Platform Engineer", "active": True,
         "postingUrl": SMARTRECRUITERS_URL,
-        "company": {"identifier": "example-co"},
+        "company": {"identifier": "example-co", "name": "Example Co"},
         "jobAd": {"sections": {
             "companyDescription": {"text": "<p>Shared example-co intro.</p>"},
             "jobDescription": {"text": "<h2>Role</h2><p>Build reliable systems.</p>"},

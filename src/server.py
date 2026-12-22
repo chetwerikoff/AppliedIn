@@ -880,7 +880,11 @@ def _manual_intake_identity(url: str, meta: dict) -> tuple[str, str]:
             proof = jd._workable_intake_identity(url, meta)
             if isinstance(observed_scripts, list):
                 proof["page_scripts"] = observed_scripts
-    native = source and source["ats"] in {"greenhouse", "ashby", "lever", "workable"}
+    if (source and source["ats"] == "smartrecruiters"
+            and "hidden_text_retained" in (meta.get("posting_guard") or {}).get("reasons", [])):
+        return "", ""
+    native = source and source["ats"] in {"greenhouse", "ashby", "lever",
+                                          "workable", "smartrecruiters"}
     if source and source["ats"] == "workday":
         parsed = jd._api_url(url)
         guard = meta.get("posting_guard") or {}
@@ -2445,6 +2449,7 @@ def create_app() -> FastAPI:
             return {"ok": False, "error": "a job URL is required"}
         submitted_url = url
         url = _resolve_short_link(url)
+        url = jd._smartrecruiters_canonical_url(url)
         identity = _manual_role_identity(url)
         if not identity:
             return {"ok": False, "error": "posting_identity_unresolved"}

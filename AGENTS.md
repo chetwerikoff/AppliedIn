@@ -305,14 +305,20 @@ changed from `.local/operator/daemon-adopted-sha` to `HEAD`, or when that fact
 is missing or does not name a readable commit. "Not idle, restart pending" is a
 normal state: the unit waits up to 24 hours and notifies the architect through
 `.local/operator/notify_lead.sh` on failure. The merge agent, which starts only
-after a failed step, follows this section.
+after a failed step, follows this section. For that manual path the daemon's
+running commit is the same fact, so restart and canary decisions use the range
+from `.local/operator/daemon-adopted-sha` through the checkout's current `HEAD`
+(not only the latest merge). If the fact is missing or does not name a readable
+commit, the running commit is unknown: both a restart and the canary are due.
 
 1. Adopt `main` with `git merge --ff-only` (dirty or diverged: report, never
    force). Never stage, stash, reset, clean or revert operator files:
    `config/watchlist.yaml`, `config/preferences.yaml`, `.local/`, `.env*`,
    `resume/`, `output/` and untracked files stay untouched. Never read `.env`.
 2. `uv sync --locked` when `uv.lock` or `pyproject.toml` changed.
-3. A change under `src/` or `web/` needs a daemon restart (no hot reload).
+3. A change under `src/` or `web/` from the recorded daemon commit to the
+   current `HEAD`, or an unknown running commit, needs a daemon restart (no hot
+   reload).
    Restart only with `systemctl --user restart appliedin.service`, and only when
    one snapshot reading taken immediately before holds all: (a) `/stats`
    `discovering` is false (`scan_active` is not the signal); (b) no claim in
@@ -324,8 +330,9 @@ after a failed step, follows this section.
    starts between the reading and the restart is not excluded. Not idle: leave
    the merge adopted, do not restart, report "restart pending" to the
    orchestrator. Never stop or restart the BrowserSkill daemon (`bsk`).
-4. A change to `src/server.py` intake or `src/tools/jd.py` identity, or an
-   unknown running commit: run
+4. A change to `src/server.py` intake or `src/tools/jd.py` identity from the
+   recorded daemon commit to the current `HEAD`, or an unknown running commit:
+   run
    `.venv/bin/python -I .local/operator/intake-canary.py --compare .local/operator/intake-canary-baseline.json`
    before the restart; exit 1 holds the restart, exit 2 is an infrastructure
    failure, and a missing file or other nonzero exit also holds it. Report

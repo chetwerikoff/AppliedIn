@@ -110,6 +110,7 @@ def adopt(old: str, new: str) -> int:
             "--unit",
             UNIT,
             "--collect",
+            "--service-type=exec",
             "--setenv=PATH",
             "--working-directory",
             str(root),

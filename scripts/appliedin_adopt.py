@@ -198,13 +198,11 @@ def _is_linkedin_claim(claim: dict) -> bool:
 
 def _check_claims(root: Path, now: float) -> tuple[bool, str | None]:
     claims_dir = root / CLAIMS_REL
-    if not claims_dir.exists():
-        return True, None
     try:
+        if not claims_dir.is_dir():
+            return False, "claim store unreadable"
         entries = sorted(claims_dir.iterdir(), key=lambda path: path.name)
     except OSError:
-        return False, "claim store unreadable"
-    if not claims_dir.is_dir():
         return False, "claim store unreadable"
     for path in entries:
         if path.suffix != ".json":
@@ -217,8 +215,10 @@ def _check_claims(root: Path, now: float) -> tuple[bool, str | None]:
         if not isinstance(claim, dict):
             return False, "claim file unreadable"
         state = claim.get("state")
-        if state not in ("filling", "submit-clicked"):
+        if state == "recorded":
             continue
+        if state not in ("filling", "submit-clicked"):
+            return False, "claim state unreadable"
         if state == "filling" and _is_linkedin_claim(claim):
             return False, "linkedin claim in filling"
         timestamps: list[float] = []
@@ -239,8 +239,6 @@ def _check_log(root: Path, now: float) -> tuple[bool, str | None]:
     path = root / LOG_REL
     try:
         info = path.stat()
-    except FileNotFoundError:
-        return True, None
     except OSError:
         return False, "linkedin-log.md unreadable"
     if not stat_module.S_ISREG(info.st_mode):
@@ -462,12 +460,14 @@ def run_unit(root: Path | None = None) -> int:
                 raise UnitFailure("read git HEAD after fact", adopt_commit) from exc
             last_commit = current_head
             try:
-                due_again = bool(
-                    changed_paths(root, adopt_commit, current_head, RESTART_PATHS)
-                )
+                due_again = bool(changed_paths(root, adopt_commit, current_head, RESTART_PATHS))
             except GitFailure as exc:
                 raise UnitFailure("post-fact diff", current_head) from exc
             if due_again:
+                # A healthy restart and its recorded fact close the pending
+                # window; the newer commit gets its own 24-hour idle allowance.
+                idle_deadline = None
+                idle_state = {"last": "idle conditions not met"}
                 continue
             return 0
     except UnitFailure as failure:

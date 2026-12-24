@@ -3354,3 +3354,281 @@ def test_smartrecruiters_invalid_oneclick_record_refuses_without_row(
     assert not env.tracking.guard_calls and not env.tracking.metadata_calls
     assert not env.tracking.status_calls
     assert tr.requests == [_SR_API_UUID]
+
+
+# #487: a custom employer-hosted page may bind a sole URL-less JobPosting
+# through page-level canonical/og:url links from the same HTML response.
+_CUSTOM_URL = "https://careers.example-co.test/jobs/platform-engineer-17"
+_CUSTOM_OTHER_URL = "https://careers.example-co.test/jobs/platform-engineer-18"
+_CUSTOM_ROOT_URL = "https://careers.example-co.test/"
+_CUSTOM_EMPLOYER = "Synthetic Example Co"
+_CUSTOM_OTHER_EMPLOYER = "Other Synthetic Co"
+_CUSTOM_TITLE = "Synthetic Platform Engineer"
+
+
+def _custom_posting(*, url=None, employer=_CUSTOM_EMPLOYER, title=_CUSTOM_TITLE,
+                    identifier=None, main_entity=None):
+    posting = {"@type": "JobPosting",
+               "hiringOrganization": {"name": employer},
+               "title": title}
+    if url is not None:
+        posting["url"] = url
+    if identifier is not None:
+        posting["identifier"] = identifier
+    if main_entity is not None:
+        posting["mainEntityOfPage"] = main_entity
+    return posting
+
+
+def _custom_page(*, postings=(), canonicals=(), og_urls=(),
+                 title="Unrelated Page Title",
+                 site_name="Unrelated Site Brand",
+                 heading="Unrelated Heading", body=JD_TEXT):
+    head = [f"<title>{title}</title>",
+            f'<meta property="og:site_name" content="{site_name}">']
+    for href in canonicals:
+        head.append(f'<link rel="canonical" href="{href}">')
+    for value in og_urls:
+        head.append(f'<meta property="og:url" content="{value}">')
+    for posting in postings:
+        head.append('<script type="application/ld+json">'
+                    + json.dumps(posting) + "</script>")
+    return ("<html><head>" + "".join(head) + "</head><body>"
+            f"<h1>{heading}</h1><p>{body}</p></body></html>")
+
+
+def _serve_custom_page(monkeypatch, url, html, *, effective=None):
+    def read(requested, headers, **kwargs):
+        if requested == url:
+            return html, effective or url
+        return None
+    monkeypatch.setattr(jd, "_get", read)
+
+
+@pytest.mark.parametrize("witness", ["canonical", "og:url", "both"])
+def test_custom_page_level_witness_binds_url_less_posting(env, monkeypatch, witness):
+    canonicals = [_CUSTOM_URL] if witness in {"canonical", "both"} else []
+    og_urls = [_CUSTOM_URL] if witness in {"og:url", "both"} else []
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=canonicals, og_urls=og_urls)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    result = _apply(env, _CUSTOM_URL, company="Untrusted Body Employer",
+                    title="Untrusted Body Title").json()
+    assert result["ok"] is True
+    assert result["company"] == _CUSTOM_EMPLOYER
+    assert result["title"] == _CUSTOM_TITLE
+    pk = result["pk"]
+    row = env.tracking.rows[pk]
+    assert row["company"] == _CUSTOM_EMPLOYER
+    assert row["title"] == _CUSTOM_TITLE
+    assert row["ats"] == "custom"
+    assert row["jd_url"] == _CUSTOM_URL
+    assert len(env.tracking.rows) == 1
+    assert env.runs == [pk]
+
+
+@pytest.mark.parametrize(("canonicals", "og_urls"), [
+    pytest.param((), (), id="no-page-witness"),
+    pytest.param((_CUSTOM_OTHER_URL,), (), id="canonical-other-posting"),
+    pytest.param((), (_CUSTOM_OTHER_URL,), id="og-url-other-posting"),
+    pytest.param((_CUSTOM_ROOT_URL,), (), id="canonical-site-root"),
+    pytest.param((), (_CUSTOM_ROOT_URL,), id="og-url-site-root"),
+    pytest.param((_CUSTOM_URL,), (_CUSTOM_OTHER_URL,), id="canonical-og-disagree"),
+    pytest.param((_CUSTOM_URL, _CUSTOM_OTHER_URL), (), id="two-canonicals-disagree"),
+    pytest.param((_CUSTOM_OTHER_URL, _CUSTOM_URL), (), id="two-canonicals-disagree-reversed"),
+    pytest.param((), (_CUSTOM_URL, _CUSTOM_OTHER_URL), id="two-og-urls-disagree"),
+    pytest.param((), (_CUSTOM_OTHER_URL, _CUSTOM_URL), id="two-og-urls-disagree-reversed"),
+])
+def test_custom_page_level_witness_refuses_unbound_links(
+        env, monkeypatch, canonicals, og_urls):
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=canonicals, og_urls=og_urls)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param(_custom_posting(
+        url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
+        title="Other Synthetic Role"), id="top-level-other-url"),
+    pytest.param(_custom_posting(
+        employer=_CUSTOM_OTHER_EMPLOYER, title="Other Synthetic Role"),
+        id="top-level-url-less"),
+    pytest.param({"@type": "ItemList", "itemListElement": [
+        {"@type": "ListItem", "item": _custom_posting(
+            url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
+            title="Other Synthetic Role")}]}, id="nested-item-list"),
+])
+def test_custom_page_level_witness_refuses_second_job_posting(
+        env, monkeypatch, extra):
+    html = _custom_page(postings=[_custom_posting(), extra],
+                        canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize("posting", [
+    pytest.param(_custom_posting(employer=""), id="missing-employer"),
+    pytest.param(_custom_posting(title=""), id="missing-title"),
+])
+def test_custom_page_level_witness_refuses_incomplete_pair(
+        env, monkeypatch, posting):
+    html = _custom_page(postings=[posting], canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+
+
+@pytest.mark.parametrize(("canonicals", "og_urls"), [
+    pytest.param((), (), id="no-page-witness"),
+    pytest.param((_CUSTOM_URL,), (), id="canonical-matches"),
+    pytest.param((), (_CUSTOM_URL,), id="og-url-matches"),
+])
+def test_custom_page_level_witness_never_overrides_contradicting_posting_url(
+        env, monkeypatch, canonicals, og_urls):
+    posting = _custom_posting(url=_CUSTOM_OTHER_URL)
+    html = _custom_page(postings=[posting],
+                        canonicals=canonicals, og_urls=og_urls)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+
+
+def test_custom_page_level_witness_never_overrides_contradicting_main_entity(
+        env, monkeypatch):
+    posting = _custom_posting(main_entity=_CUSTOM_OTHER_URL)
+    html = _custom_page(postings=[posting], canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+
+
+@pytest.mark.parametrize("witness", ["canonical", "og:url"])
+def test_custom_page_level_witness_ignores_identifier_mismatch(
+        env, monkeypatch, witness):
+    posting = _custom_posting(identifier={"value": "INTERNAL-REF-999"})
+    canonicals = [_CUSTOM_URL] if witness == "canonical" else []
+    og_urls = [_CUSTOM_URL] if witness == "og:url" else []
+    html = _custom_page(postings=[posting],
+                        canonicals=canonicals, og_urls=og_urls)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    result = _apply(env, _CUSTOM_URL).json()
+    assert result["ok"] is True
+    assert (result["company"], result["title"]) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    assert len(env.tracking.rows) == 1
+
+
+@pytest.mark.parametrize("extra", [
+    pytest.param(_custom_posting(
+        url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
+        title="Other Synthetic Role"), id="other-url"),
+    pytest.param(_custom_posting(
+        employer=_CUSTOM_OTHER_EMPLOYER, title="Other Synthetic Role"),
+        id="url-less"),
+    pytest.param({"@type": "ItemList", "itemListElement": [
+        {"@type": "ListItem", "item": _custom_posting(
+            url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
+            title="Other Synthetic Role")}]}, id="nested-item-list"),
+])
+def test_custom_explicit_posting_url_survives_unrelated_second_posting(
+        env, monkeypatch, extra):
+    posting = _custom_posting(url=_CUSTOM_URL)
+    html = _custom_page(postings=[posting, extra], canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    result = _apply(env, _CUSTOM_URL).json()
+    assert result["ok"] is True
+    assert (result["company"], result["title"]) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    assert len(env.tracking.rows) == 1
+
+
+def test_custom_explicit_posting_url_ignores_page_level_contradiction(
+        env, monkeypatch):
+    posting = _custom_posting(url=_CUSTOM_URL)
+    html = _custom_page(postings=[posting], canonicals=[_CUSTOM_OTHER_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+
+
+@pytest.mark.parametrize(("ats", "url"), [
+    ("greenhouse", "https://boards.greenhouse.io/example-co/jobs/4242"),
+    ("ashby", "https://jobs.ashbyhq.com/example-co/"
+              "11111111-2222-4333-8444-555555555555"),
+    ("lever", "https://jobs.lever.co/example-co/role-17"),
+    ("workday", "https://example-co.wd5.myworkdayjobs.com/External/job/"
+                "Remote/Role_JR0099"),
+    ("workable", "https://apply.workable.com/example-co/j/X1AB23"),
+    ("smartrecruiters", "https://jobs.smartrecruiters.com/example-co/"
+                        "98765-Synthetic"),
+    ("eightfold", "https://example-co.eightfold.ai/careers/job/7788"),
+    ("personio", "https://example-co.jobs.personio.de/job/4321"),
+    ("linkedin", "https://www.linkedin.com/jobs/view/1234567890/"),
+])
+def test_non_custom_sources_ignore_page_level_witnesses(
+        env, monkeypatch, ats, url):
+    assert server._manual_role_identity(url)["ats"] == ats
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=[url], og_urls=[url])
+    _serve_custom_page(monkeypatch, url, html)
+    assert server._manual_posting_identity(url) == ("", "")
+
+
+def test_custom_page_level_witness_requires_page_read(env, monkeypatch):
+    posting = _custom_posting()
+    html = _custom_page(postings=[posting], canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(
+        _CUSTOM_URL, scripts=[json.dumps(posting)]) == ("", "")
+
+
+def test_custom_page_level_witness_refuses_redirected_page(env, monkeypatch):
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html,
+                       effective=_CUSTOM_OTHER_URL)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+
+
+def test_custom_page_level_witness_dedupe_and_applied_duplicate(
+        env, monkeypatch):
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=[_CUSTOM_URL])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    first = _apply(env, _CUSTOM_URL).json()
+    assert first["ok"] is True
+    pk = first["pk"]
+    second = _apply(env, _CUSTOM_URL).json()
+    assert second["ok"] is True and second["status"] == "existing"
+    assert second["pk"] == pk
+    assert len(env.tracking.rows) == 1
+    env.tracking.rows[pk].update(
+        status="applied", confirmation_id="synthetic-confirmation")
+    before = deepcopy(env.tracking.rows)
+    applied = _apply(env, _CUSTOM_URL).json()
+    assert applied == {"ok": False, "error": "duplicate_application"}
+    assert env.tracking.rows == before
+    assert len(env.tracking.rows) == 1

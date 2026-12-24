@@ -814,6 +814,7 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
         if not source_identity:
             return "", ""
         workday = source_identity["ats"] == "workday"
+        page_witnesses: list[str] = []
         if scripts is None:
             if workday:
                 page = jd._workday_http_page(url)
@@ -838,6 +839,8 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
             parser.feed(html)
             parser.close()
             scripts = parser.structured
+            page_witnesses = [value for value in (*parser.canonicals, *parser.og_urls)
+                              if value]
         if workday:
             posting = jd._workday_page_posting(url, scripts)
             return (_manual_identity_pair(posting["hiringOrganization"]["name"], posting["title"])
@@ -860,6 +863,10 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
             posting = jd._ashby_page_posting(url, scripts, same_witness)
         else:
             posting = jd._bound_job_posting(scripts, same_witness)
+            if (posting is None and source_identity["ats"] == "custom"
+                    and page_witnesses):
+                posting = jd._page_bound_job_posting(
+                    scripts, page_witnesses, same_witness)
         if posting is None:
             return "", ""
         return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))

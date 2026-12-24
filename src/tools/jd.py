@@ -723,6 +723,7 @@ class _JobHTMLIdentity(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.canonicals: list[str] = []
+        self.og_urls: list[str] = []
         self.structured: list[str] = []
         self._ld: list[str] | None = None
         self.title = ""
@@ -745,6 +746,9 @@ class _JobHTMLIdentity(HTMLParser):
             self._title = []
         if tag == "meta":
             key = (fields.get("property") or fields.get("name") or "").lower()
+            if key == "og:url":
+                # Keep every URL witness, not just the last display metadata value.
+                self.og_urls.append(fields.get("content") or "")
             if key in {"og:title", "og:site_name", "og:type"}:
                 self.meta[key] = fields.get("content") or ""
         if tag in {"h1", "h2", "h3"} and self._heading is None:
@@ -916,6 +920,15 @@ def _posting_identity_pair(company: object, title: object) -> tuple[str, str]:
     return company, title
 
 
+def _job_posting_witnesses(item: dict) -> list:
+    """Every explicit URL witness owned by one JobPosting object."""
+    page = item.get("mainEntityOfPage")
+    if isinstance(page, dict):
+        page = page.get("@id") or page.get("url")
+    return [value for value in (item.get("url"), page)
+            if value is not None and value != ""]
+
+
 def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
     """Select exactly one JobPosting with all explicit URL witnesses bound."""
     matches = []
@@ -933,14 +946,38 @@ def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
             kind = item.get("@type")
             if "JobPosting" not in (kind if isinstance(kind, list) else [kind]):
                 continue
-            page = item.get("mainEntityOfPage")
-            if isinstance(page, dict):
-                page = page.get("@id") or page.get("url")
-            witnesses = [value for value in (item.get("url"), page)
-                         if value is not None and value != ""]
+            witnesses = _job_posting_witnesses(item)
             if witnesses and all(same_witness(value) for value in witnesses):
                 matches.append(item)
     return matches[0] if len(matches) == 1 else None
+
+
+def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
+                            same_witness) -> dict | None:
+    """Bind a sole URL-less JobPosting through page-level canonical/og:url links.
+
+    Only custom sources call this with witnesses parsed from the same HTML
+    response as the scripts. Every non-empty page witness must name the
+    requested posting, and the page must hold exactly one JobPosting at any
+    JSON-LD depth; a posting with its own URL witness keeps the explicit rule.
+    """
+    if not page_witnesses or not all(same_witness(value) for value in page_witnesses):
+        return None
+    postings = []
+    for raw in scripts:
+        queue = [json.loads(raw)]
+        while queue:
+            item = queue.pop()
+            if isinstance(item, list):
+                queue.extend(item)
+            elif isinstance(item, dict):
+                kind = item.get("@type")
+                if "JobPosting" in (kind if isinstance(kind, list) else [kind]):
+                    postings.append(item)
+                queue.extend(item.values())
+    if len(postings) != 1 or _job_posting_witnesses(postings[0]):
+        return None
+    return postings[0]
 
 
 def _ashby_page_posting(url: str, scripts: list[str], same_witness) -> dict | None:

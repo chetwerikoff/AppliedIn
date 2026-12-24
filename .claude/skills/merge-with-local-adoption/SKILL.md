@@ -8,8 +8,10 @@ description: Carry out an authorized PR merge, adopt the merged default branch i
 [AGENTS.md](../../../AGENTS.md) owns merge authorization and exact native identity;
 [the execution flow](~/Projects/orch/docs/flow.md) owns readiness and runner transitions.
 Workers do not merge merely because implementation is complete. Act only on a
-direct user merge instruction or as the fresh merge agent started by the runner
-on READY. Authorization never makes failed checks pass.
+direct user merge instruction or as the fresh merge agent started by the runner:
+on READY in a project without `scripts/orch-merge-steps`, otherwise by the
+[merge run](~/Projects/orch/docs/runner.md#merge-run) when one of its steps failed. The prompt
+then names that step, the completed steps and the limits on merging. Authorization never makes failed checks pass.
 
 ## 1. Bind the exact target
 
@@ -93,10 +95,16 @@ available `orca-cli` skill for current command syntax and identity handling.
 2. Inspect complete target status. Preserve unexpected dirty or moved work and
    report its owner/next action rather than deleting it under an old binding.
 3. Stop/close only native terminals and processes bound to this exact target.
-   Preserve mixed or unrelated panes. Confirm target quiescence before removal;
+   Preserve mixed or unrelated panes. Orca terminals whose cwd is inside `WT` are
+   bound to this target: close them with `terminal close` before removal; that is
+   not a pattern kill. Confirm target quiescence before removal;
    unreadable process state is uncertainty, not proof of no holders.
    The user's service manager (`systemd --user`) and its `(sd-pam)` helper deny
    cwd reads by design; they never hold a worktree and are not uncertainty.
+   Helper processes of the shared OpenCode service (an MCP server whose parent is
+   `opencode serve --service`) can keep a cwd in `WT` after the worker's session or
+   a review session stopped. When no session of this Issue is active, they do not
+   hold the target: leave them running and remove `WT`.
 4. Remove only `WT` through the supported lifecycle. Do not use broad path/name
    matching, bulk prune, recursive deletion, or a force fallback to override an
    ambiguous target, live holder, or permission failure.

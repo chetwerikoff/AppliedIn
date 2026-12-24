@@ -1853,10 +1853,13 @@ async def _tailor_only(pk: str, state: dict, title: str, company: str) -> None:
     runner = Runner(agent=tailor, app_name=_APP, session_service=sessions)
     msg = types.Content(role="user", parts=[types.Part(
         text=f"Tailor the résumé for {title} at {company}.")])
-    async for event in runner.run_async(user_id=_USER, session_id=sid, new_message=msg):
-        for response in event.get_function_responses() or []:
-            if response.name == "save_tailored_resume":
-                _observe_pdf(response.response)
+    from core.chatgpt_stream import session_scope
+
+    with session_scope(pk=pk):
+        async for event in runner.run_async(user_id=_USER, session_id=sid, new_message=msg):
+            for response in event.get_function_responses() or []:
+                if response.name == "save_tailored_resume":
+                    _observe_pdf(response.response)
 
 
 def retailor(pk: str, note: str | None = None, stores: Any = None) -> dict:
@@ -2562,11 +2565,14 @@ async def _apply_direct(pk: str, stores: Any) -> dict:
         return changed
     emit("running", pk=pk, agent="applier", detail="filling the form…", url=jd_url)
 
-    result = await browser_apply(
-        jd_url, company, facts, get_settings().browser_model,
-        pk=pk, jd_text=jd_text, resume_tex=resume_tex,
-        github=_github_context(), resume_path=_resume_pdf_path(row),
-    )
+    from core.chatgpt_stream import session_scope
+
+    with session_scope(pk=pk):
+        result = await browser_apply(
+            jd_url, company, facts, get_settings().browser_model,
+            pk=pk, jd_text=jd_text, resume_tex=resume_tex,
+            github=_github_context(), resume_path=_resume_pdf_path(row),
+        )
     if result.get("reason") == "posting_guard_review_required":
         return _guard_refusal(pk, stores)
     # A manual confirmation can arrive while the browser is filling the form.
@@ -3553,6 +3559,17 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
 
 
 async def _drive_preparation(runner: Runner, pk: str, message: Any, stores: Any, *,
+                       prepare_only: bool = False, no_enqueue: bool = False) -> dict:
+    """Bind one stable provider conversation id to this job's ADK run."""
+    from core.chatgpt_stream import session_scope
+
+    with session_scope(pk=pk):
+        return await _drive_preparation_steps(
+            runner, pk, message, stores,
+            prepare_only=prepare_only, no_enqueue=no_enqueue)
+
+
+async def _drive_preparation_steps(runner: Runner, pk: str, message: Any, stores: Any, *,
                        prepare_only: bool = False, no_enqueue: bool = False) -> dict:
     """Run the agent, streaming each step's input/response; catch the human gate.
     In AUTO mode the "Ready to apply?" approval is decided by code (score ≥

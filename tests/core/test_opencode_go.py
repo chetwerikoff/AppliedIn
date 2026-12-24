@@ -871,6 +871,52 @@ def test_commandcode_session_header_is_stable_and_pk_isolated(
     assert first != second
 
 
+async def test_production_job_boundary_binds_commandcode_session_per_pk(
+        monkeypatch, commandcode_settings):
+    from agent import run as agent_run
+
+    sessions = []
+
+    async def fake_acompletion(*_args, **kwargs):
+        headers = _lower_headers(kwargs.get("extra_headers"))
+        sessions.append(headers["commandcode-session-id"])
+        return "ok"
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    install()
+    stores = SimpleNamespace(
+        tracking=SimpleNamespace(get=lambda pk: {"pk": pk}))
+
+    class Runner:
+        def __init__(self, pk):
+            self.pk = pk
+
+        async def run_async(self, *, user_id, session_id, new_message):
+            assert session_id == self.pk
+            await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+            await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+            raise RuntimeError("synthetic boundary stop")
+            yield  # pragma: no cover
+
+    async def run_one(pk):
+        with pytest.raises(RuntimeError, match="synthetic boundary stop"):
+            await agent_run._drive_async(Runner(pk), pk, None, stores)
+        return sessions[-2:]
+
+    default = current_session_id()
+    pk_a = "example-co#synthetic-boundary-a"
+    pk_b = "example-co#synthetic-boundary-b"
+    a_first = await run_one(pk_a)
+    a_second = await run_one(pk_a)
+    b_only = await run_one(pk_b)
+    expected_a = job_session_id(pk_a, "")
+    expected_b = job_session_id(pk_b, "")
+    assert a_first == a_second == [expected_a, expected_a]
+    assert b_only == [expected_b, expected_b]
+    assert expected_a != expected_b
+    assert current_session_id() == default
+
+
 @pytest.mark.parametrize("base", [_DEFAULT_BASE, _COMMANDCODE_LOOKALIKE_BASE])
 def test_commandcode_header_absent_for_default_and_lookalike_hosts(
         monkeypatch, _isolate_go_environment, base):

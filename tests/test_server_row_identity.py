@@ -3367,8 +3367,8 @@ _CUSTOM_TITLE = "Synthetic Platform Engineer"
 
 
 def _custom_posting(*, url=None, employer=_CUSTOM_EMPLOYER, title=_CUSTOM_TITLE,
-                    identifier=None, main_entity=None):
-    posting = {"@type": "JobPosting",
+                    identifier=None, main_entity=None, kind="JobPosting"):
+    posting = {"@type": kind,
                "hiringOrganization": {"name": employer},
                "title": title}
     if url is not None:
@@ -3381,7 +3381,7 @@ def _custom_posting(*, url=None, employer=_CUSTOM_EMPLOYER, title=_CUSTOM_TITLE,
 
 
 def _custom_page(*, postings=(), canonicals=(), og_urls=(),
-                 title="Unrelated Page Title",
+                 template_head="", title="Unrelated Page Title",
                  site_name="Unrelated Site Brand",
                  heading="Unrelated Heading", body=JD_TEXT):
     head = [f"<title>{title}</title>",
@@ -3393,6 +3393,8 @@ def _custom_page(*, postings=(), canonicals=(), og_urls=(),
     for posting in postings:
         head.append('<script type="application/ld+json">'
                     + json.dumps(posting) + "</script>")
+    if template_head:
+        head.append(f"<template>{template_head}</template>")
     return ("<html><head>" + "".join(head) + "</head><body>"
             f"<h1>{heading}</h1><p>{body}</p></body></html>")
 
@@ -3465,6 +3467,20 @@ def test_custom_page_level_witness_refuses_unbound_links(
         {"@type": "ListItem", "item": _custom_posting(
             url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
             title="Other Synthetic Role")}]}, id="nested-item-list"),
+    pytest.param(_custom_posting(
+        kind="https://schema.org/JobPosting", url=_CUSTOM_OTHER_URL,
+        employer=_CUSTOM_OTHER_EMPLOYER, title="Other Synthetic Role"),
+        id="top-level-schema-url"),
+    pytest.param({"@type": "ItemList", "itemListElement": [
+        {"@type": "ListItem", "item": _custom_posting(
+            kind="https://schema.org/JobPosting", url=_CUSTOM_OTHER_URL,
+            employer=_CUSTOM_OTHER_EMPLOYER,
+            title="Other Synthetic Role")}]}, id="nested-schema-url"),
+    pytest.param({"@type": "ItemList", "itemListElement": [
+        {"@type": "ListItem", "item": _custom_posting(
+            kind="http://schema.org/JobPosting", url=_CUSTOM_OTHER_URL,
+            employer=_CUSTOM_OTHER_EMPLOYER,
+            title="Other Synthetic Role")}]}, id="nested-http-schema-url"),
 ])
 def test_custom_page_level_witness_refuses_second_job_posting(
         env, monkeypatch, extra):
@@ -3611,6 +3627,75 @@ def test_custom_page_level_witness_refuses_redirected_page(env, monkeypatch):
     _serve_custom_page(monkeypatch, _CUSTOM_URL, html,
                        effective=_CUSTOM_OTHER_URL)
     assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+
+
+@pytest.mark.parametrize("template_head", [
+    pytest.param(f'<link rel="canonical" href="{_CUSTOM_URL}">',
+                 id="canonical"),
+    pytest.param(f'<meta property="og:url" content="{_CUSTOM_URL}">',
+                 id="og-url"),
+])
+def test_custom_page_level_witness_ignores_template_only_witness(
+        env, monkeypatch, template_head):
+    html = _custom_page(postings=[_custom_posting()],
+                        template_head=template_head)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
+
+
+@pytest.mark.parametrize("template_head", [
+    pytest.param(f'<link rel="canonical" href="{_CUSTOM_OTHER_URL}">',
+                 id="conflicting-canonical"),
+    pytest.param(f'<meta property="og:url" content="{_CUSTOM_OTHER_URL}">',
+                 id="conflicting-og-url"),
+])
+def test_custom_page_level_witness_ignores_conflicting_template_witness(
+        env, monkeypatch, template_head):
+    html = _custom_page(postings=[_custom_posting()],
+                        canonicals=[_CUSTOM_URL],
+                        template_head=template_head)
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    result = _apply(env, _CUSTOM_URL).json()
+    assert result["ok"] is True
+    assert (result["company"], result["title"]) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+
+
+def test_custom_page_level_witness_ignores_template_job_posting(
+        env, monkeypatch):
+    template_posting = _custom_posting(
+        url=_CUSTOM_OTHER_URL, employer=_CUSTOM_OTHER_EMPLOYER,
+        title="Other Synthetic Role")
+    html = _custom_page(
+        postings=[_custom_posting()], canonicals=[_CUSTOM_URL],
+        template_head='<script type="application/ld+json">'
+                      + json.dumps(template_posting) + "</script>")
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    result = _apply(env, _CUSTOM_URL).json()
+    assert result["ok"] is True
+    assert (result["company"], result["title"]) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+
+
+def test_custom_page_level_witness_refuses_template_only_job_posting(
+        env, monkeypatch):
+    template_posting = _custom_posting()
+    html = _custom_page(
+        canonicals=[_CUSTOM_URL],
+        template_head='<script type="application/ld+json">'
+                      + json.dumps(template_posting) + "</script>")
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+    assert _apply(env, _CUSTOM_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert not env.tracking.rows and not env.runs
 
 
 def test_custom_page_level_witness_dedupe_and_applied_duplicate(

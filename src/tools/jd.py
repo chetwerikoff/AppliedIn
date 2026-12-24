@@ -723,9 +723,12 @@ class _JobHTMLIdentity(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.canonicals: list[str] = []
-        self.og_urls: list[str] = []
+        self.page_witnesses: list[str] = []
         self.structured: list[str] = []
+        self.page_structured: list[str] = []
         self._ld: list[str] | None = None
+        self._ld_in_template = False
+        self._template_depth = 0
         self.title = ""
         self._title: list[str] | None = None
         self.meta: dict[str, str] = {}
@@ -738,17 +741,24 @@ class _JobHTMLIdentity(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = dict(attrs)
+        if tag == "template":
+            self._template_depth += 1
         if tag == "link" and "canonical" in (fields.get("rel") or "").lower().split():
-            self.canonicals.append(fields.get("href") or "")
+            href = fields.get("href") or ""
+            self.canonicals.append(href)
+            if href and not self._template_depth:
+                self.page_witnesses.append(href)
         if tag == "script" and (fields.get("type") or "").lower() == "application/ld+json":
             self._ld = []
+            self._ld_in_template = self._template_depth > 0
         if tag == "title" and self._title is None and not self.title:
             self._title = []
         if tag == "meta":
             key = (fields.get("property") or fields.get("name") or "").lower()
             if key == "og:url":
-                # Keep every URL witness, not just the last display metadata value.
-                self.og_urls.append(fields.get("content") or "")
+                content = fields.get("content") or ""
+                if content and not self._template_depth:
+                    self.page_witnesses.append(content)
             if key in {"og:title", "og:site_name", "og:type"}:
                 self.meta[key] = fields.get("content") or ""
         if tag in {"h1", "h2", "h3"} and self._heading is None:
@@ -770,8 +780,14 @@ class _JobHTMLIdentity(HTMLParser):
 
     def handle_endtag(self, tag: str) -> None:
         if tag == "script" and self._ld is not None:
-            self.structured.append("".join(self._ld))
+            raw = "".join(self._ld)
+            self.structured.append(raw)
+            if not self._ld_in_template:
+                self.page_structured.append(raw)
             self._ld = None
+            self._ld_in_template = False
+        if tag == "template" and self._template_depth > 0:
+            self._template_depth -= 1
         if tag == "title" and self._title is not None:
             self.title = " ".join("".join(self._title).split())
             self._title = None
@@ -952,6 +968,13 @@ def _bound_job_posting(scripts: list[str], same_witness) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+_SCHEMA_JOB_POSTING_TYPES = frozenset({
+    "JobPosting",
+    "http://schema.org/JobPosting",
+    "https://schema.org/JobPosting",
+})
+
+
 def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
                             same_witness) -> dict | None:
     """Bind a sole URL-less JobPosting through page-level canonical/og:url links.
@@ -972,7 +995,8 @@ def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
                 queue.extend(item)
             elif isinstance(item, dict):
                 kind = item.get("@type")
-                if "JobPosting" in (kind if isinstance(kind, list) else [kind]):
+                kinds = kind if isinstance(kind, list) else [kind]
+                if any(value in _SCHEMA_JOB_POSTING_TYPES for value in kinds):
                     postings.append(item)
                 queue.extend(item.values())
     if len(postings) != 1 or _job_posting_witnesses(postings[0]):

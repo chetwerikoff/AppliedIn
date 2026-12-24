@@ -21,6 +21,7 @@ from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import throttle
 
@@ -216,6 +217,14 @@ def _normalize_base(value: Any) -> str:
     return str(value or "").strip().rstrip("/")
 
 
+def _is_commandcode_host(base: Any) -> bool:
+    try:
+        host = urlsplit(str(base or "").strip()).hostname
+    except ValueError:
+        return False
+    return (host or "").lower() == "api.commandcode.ai"
+
+
 def _go_config() -> tuple[str, str, str]:
     try:
         from .config import get_settings
@@ -270,11 +279,17 @@ def _configure_go_request(args: tuple, kwargs: dict) -> dict:
     if not base or _normalize_base(base) != _normalize_base(go_base):
         return updated
     headers = dict(updated.get("extra_headers") or {})
+    commandcode = _is_commandcode_host(base)
+    dropped = ("user-agent", "x-opencode-session")
+    if commandcode:
+        dropped += ("commandcode-session-id",)
     for key in list(headers):
-        if str(key).lower() in ("user-agent", "x-opencode-session"):
+        if str(key).lower() in dropped:
             headers.pop(key, None)
     headers["User-Agent"] = f"appliedin/{_package_version()}"
     headers["x-opencode-session"] = current_session_id()
+    if commandcode:
+        headers["CommandCode-Session-Id"] = current_session_id()
     updated = {**updated, "extra_headers": headers}
     if go_effort and updated.get("reasoning_effort") is None:
         updated = {**updated, "reasoning_effort": go_effort}

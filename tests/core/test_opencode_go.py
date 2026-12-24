@@ -767,3 +767,236 @@ def test_state_top_level_ignores_unused_go_hold_with_chatgpt_stages(
     assert state["limited_until"] is None
     assert state["providers"][throttle.GO_PROVIDER]["kind"] == "usage_limit_reached"
     assert state["providers"][throttle.GO_PROVIDER]["limited_until"] == go.limited_until
+
+
+_COMMANDCODE_BASE = "https://api.commandcode.ai/provider/v1"
+_COMMANDCODE_LOOKALIKE_BASE = "https://api.commandcode.ai.example.com/provider/v1"
+_DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
+
+
+@pytest.fixture
+def commandcode_settings(_isolate_go_environment, monkeypatch):
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_MODEL", _GO_MODEL)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_API_BASE", _COMMANDCODE_BASE)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_REASONING_EFFORT", "high")
+    monkeypatch.setenv("OPENCODE_API_KEY", _GO_KEY)
+    config.get_settings.cache_clear()
+    yield
+
+
+def _lower_headers(headers):
+    return {str(key).lower(): value for key, value in (headers or {}).items()}
+
+
+def test_commandcode_sync_request_carries_configured_session_header(
+        monkeypatch, commandcode_settings):
+    seen = []
+
+    def fake(*_args, **kwargs):
+        seen.append(dict(kwargs))
+        return "ok"
+
+    monkeypatch.setattr(litellm, "completion", fake)
+    install()
+    with session_scope(pk="example-co#synthetic-cc", role="scorer"):
+        expected = current_session_id()
+        assert expected == job_session_id("example-co#synthetic-cc", "scorer")
+        assert litellm.completion(model=_GO_MODEL, messages=_MESSAGES) == "ok"
+        assert litellm.completion(
+            model=_GO_MODEL, messages=_MESSAGES,
+            extra_headers={"commandcode-session-id": "caller-stale",
+                           "X-Keep": "yes"},
+        ) == "ok"
+    assert len(seen) == 2
+    for call in seen:
+        headers = _lower_headers(call["extra_headers"])
+        assert call["api_base"] == _COMMANDCODE_BASE
+        assert call["api_key"] == _GO_KEY
+        assert call["reasoning_effort"] == "high"
+        assert headers["user-agent"] == _user_agent()
+        assert headers["x-opencode-session"] == expected
+        assert headers["commandcode-session-id"] == expected
+        assert sum(str(key).lower() == "commandcode-session-id"
+                   for key in call["extra_headers"]) == 1
+    assert seen[1]["extra_headers"]["X-Keep"] == "yes"
+
+
+async def test_commandcode_async_request_carries_configured_session_header(
+        monkeypatch, commandcode_settings):
+    seen = []
+
+    async def fake(*_args, **kwargs):
+        seen.append(dict(kwargs))
+        return "ok"
+
+    monkeypatch.setattr(litellm, "acompletion", fake)
+    install()
+    with session_scope(pk="example-co#synthetic-cc-async", role="tailor"):
+        expected = current_session_id()
+        assert await litellm.acompletion(
+            model=_GO_MODEL, messages=_MESSAGES,
+            extra_headers={"CommandCode-Session-Id": "caller-stale"},
+        ) == "ok"
+    assert len(seen) == 1
+    call = seen[0]
+    headers = _lower_headers(call["extra_headers"])
+    assert call["api_base"] == _COMMANDCODE_BASE
+    assert call["api_key"] == _GO_KEY
+    assert call["reasoning_effort"] == "high"
+    assert headers["user-agent"] == _user_agent()
+    assert headers["x-opencode-session"] == expected
+    assert headers["commandcode-session-id"] == expected
+
+
+def test_commandcode_session_header_is_stable_and_pk_isolated(
+        monkeypatch, commandcode_settings):
+    seen = []
+
+    def fake(*_args, **kwargs):
+        seen.append(dict(kwargs))
+        return "ok"
+
+    monkeypatch.setattr(litellm, "completion", fake)
+    install()
+    with session_scope(pk="example-co#synthetic-a", role="scorer") as first:
+        litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+        litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+    with session_scope(pk="example-co#synthetic-b", role="scorer") as second:
+        litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+    values = [
+        _lower_headers(call["extra_headers"])["commandcode-session-id"]
+        for call in seen
+    ]
+    assert values == [first, first, second]
+    assert first != second
+
+
+async def test_production_job_boundary_binds_commandcode_session_per_pk(
+        monkeypatch, commandcode_settings):
+    from agent import run as agent_run
+
+    sessions = []
+
+    async def fake_acompletion(*_args, **kwargs):
+        headers = _lower_headers(kwargs.get("extra_headers"))
+        sessions.append(headers["commandcode-session-id"])
+        return "ok"
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    install()
+    stores = SimpleNamespace(
+        tracking=SimpleNamespace(get=lambda pk: {"pk": pk}))
+
+    class Runner:
+        def __init__(self, pk):
+            self.pk = pk
+
+        async def run_async(self, *, user_id, session_id, new_message):
+            assert session_id == self.pk
+            await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+            await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+            raise RuntimeError("synthetic boundary stop")
+            yield  # pragma: no cover
+
+    async def run_one(pk):
+        with pytest.raises(RuntimeError, match="synthetic boundary stop"):
+            await agent_run._drive_async(Runner(pk), pk, None, stores)
+        return sessions[-2:]
+
+    default = current_session_id()
+    pk_a = "example-co#synthetic-boundary-a"
+    pk_b = "example-co#synthetic-boundary-b"
+    a_first = await run_one(pk_a)
+    a_second = await run_one(pk_a)
+    b_only = await run_one(pk_b)
+    expected_a = job_session_id(pk_a, "")
+    expected_b = job_session_id(pk_b, "")
+    assert a_first == a_second == [expected_a, expected_a]
+    assert b_only == [expected_b, expected_b]
+    assert expected_a != expected_b
+    assert current_session_id() == default
+
+
+@pytest.mark.parametrize("base", [_DEFAULT_BASE, _COMMANDCODE_LOOKALIKE_BASE])
+def test_commandcode_header_absent_for_default_and_lookalike_hosts(
+        monkeypatch, _isolate_go_environment, base):
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_MODEL", _GO_MODEL)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_API_BASE", base)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_REASONING_EFFORT", "high")
+    monkeypatch.setenv("OPENCODE_API_KEY", _GO_KEY)
+    config.get_settings.cache_clear()
+    seen = []
+
+    def fake(*_args, **kwargs):
+        seen.append(dict(kwargs))
+        return "ok"
+
+    monkeypatch.setattr(litellm, "completion", fake)
+    install()
+    with session_scope(pk="example-co#synthetic-nocc", role="scorer") as expected:
+        litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+    assert len(seen) == 1
+    call = seen[0]
+    headers = _lower_headers(call["extra_headers"])
+    assert call["api_base"] == base
+    assert call["api_key"] == _GO_KEY
+    assert call["reasoning_effort"] == "high"
+    assert headers["x-opencode-session"] == expected
+    assert "commandcode-session-id" not in headers
+
+
+def test_commandcode_header_reaches_the_real_litellm_request_path(
+        monkeypatch, commandcode_settings):
+    seen = []
+
+    def responder(request):
+        seen.append(request)
+        return httpx.Response(200, request=request, json=_completion_body())
+
+    install()
+    with httpx.Client(transport=httpx.MockTransport(responder)) as client:
+        handler = HTTPHandler(client=client)
+        monkeypatch.setattr(llm_http, "_get_httpx_client", lambda *a, **kw: handler)
+        with session_scope(pk="example-co#synthetic-cc-real", role="scorer"):
+            expected = current_session_id()
+            litellm.completion(model=_GO_MODEL, messages=_MESSAGES)
+    assert len(seen) == 1
+    request = seen[0]
+    assert str(request.url) == _COMMANDCODE_BASE + "/chat/completions"
+    assert request.headers["user-agent"] == _user_agent()
+    assert request.headers["x-opencode-session"] == expected
+    assert request.headers["commandcode-session-id"] == expected
+    assert request.headers["authorization"] == f"Bearer {_GO_KEY}"
+    assert json.loads(request.content)["thinking"] == {"type": "enabled"}
+
+
+async def test_commandcode_async_header_reaches_the_real_litellm_request_path(
+        monkeypatch, commandcode_settings):
+    seen = []
+
+    def responder(request):
+        seen.append(request)
+        return httpx.Response(200, request=request, json=_completion_body())
+
+    install()
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(responder))
+    try:
+        monkeypatch.setattr(AsyncHTTPHandler, "create_client",
+                            lambda _self, *a, **kw: async_client)
+        async_handler = AsyncHTTPHandler()
+        monkeypatch.setattr(llm_http, "get_async_httpx_client",
+                            lambda *a, **kw: async_handler)
+        with session_scope(pk="example-co#synthetic-cc-real-async",
+                           role="critic"):
+            expected = current_session_id()
+            await litellm.acompletion(model=_GO_MODEL, messages=_MESSAGES)
+    finally:
+        await async_client.aclose()
+    assert len(seen) == 1
+    request = seen[0]
+    assert str(request.url) == _COMMANDCODE_BASE + "/chat/completions"
+    assert request.headers["user-agent"] == _user_agent()
+    assert request.headers["x-opencode-session"] == expected
+    assert request.headers["commandcode-session-id"] == expected
+    assert request.headers["authorization"] == f"Bearer {_GO_KEY}"
+    assert json.loads(request.content)["thinking"] == {"type": "enabled"}

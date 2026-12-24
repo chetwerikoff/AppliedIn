@@ -86,6 +86,16 @@ def stubs(tmp_path, monkeypatch):
     return SimpleNamespace(bin=bin_dir, markers=markers)
 
 
+def _ensure_idle_sources(repo: Path) -> None:
+    operator = repo / ".local" / "operator"
+    operator.mkdir(parents=True, exist_ok=True)
+    (operator / "claims").mkdir(exist_ok=True)
+    log = operator / "linkedin-log.md"
+    log.write_text("synthetic old row\n", encoding="utf-8")
+    # Older than every fake clock used here, so it reads as unchanged for 15m.
+    os.utime(log, (1_600_000_000, 1_600_000_000))
+
+
 def _install_canary(repo: Path, tmp_path: Path, monkeypatch, *, exit_code=0, hook=None) -> Path:
     prefix = "MERGE_STEPS_PY"
     _write_exe(repo / ".venv" / "bin" / "python", prefix)
@@ -96,8 +106,8 @@ def _install_canary(repo: Path, tmp_path: Path, monkeypatch, *, exit_code=0, hoo
         monkeypatch.delenv(f"{prefix}_HOOK", raising=False)
     else:
         monkeypatch.setenv(f"{prefix}_HOOK", hook)
+    _ensure_idle_sources(repo)
     operator = repo / ".local" / "operator"
-    operator.mkdir(parents=True, exist_ok=True)
     (operator / "intake-canary.py").write_text("# synthetic canary stub\n", encoding="utf-8")
     (operator / "intake-canary-baseline.json").write_text("{}\n", encoding="utf-8")
     return marker
@@ -241,9 +251,7 @@ def test_merge_steps_adopt_lock_change_runs_uv_sync(stubs, tmp_path, lock_path):
     assert _calls(stubs.markers["systemd-run"]) == []
 
 
-def test_merge_steps_adopt_lock_failure_fails_step_without_unit(
-    stubs, tmp_path, monkeypatch
-):
+def test_merge_steps_adopt_lock_failure_fails_step_without_unit(stubs, tmp_path, monkeypatch):
     repo = _repo(tmp_path / "operator")
     old = _commit(repo, {"README.md": "base\n", "src/core.py": "v1\n"})
     new = _commit(repo, {"uv.lock": "changed\n", "src/core.py": "v2\n"})
@@ -274,6 +282,7 @@ def test_merge_steps_adopt_detached_unit_returns_without_waiting(stubs, tmp_path
     assert len(started) == 1
     args = started[0]
     assert args[0:4] == ["--user", "--unit", "appliedin-adopt", "--collect"]
+    assert "--service-type=exec" in args
     assert "--setenv=PATH" in args
     assert "--wait" not in args and "--pipe" not in args
     workdir = args.index("--working-directory")
@@ -335,13 +344,13 @@ def test_merge_steps_adopt_failed_systemd_run_fails_step(stubs, tmp_path, monkey
 
     result = _run_script(LAUNCHER, ["adopt", old, new], repo)
     assert result.returncode != 0
-    assert len(_calls(stubs.markers["systemd-run"])) == 1
+    started = _calls(stubs.markers["systemd-run"])
+    assert len(started) == 1
+    assert "--service-type=exec" in started[0]
 
 
 @pytest.mark.parametrize("fact_kind", ["missing", "bad-commit", "empty", "directory"])
-def test_merge_steps_unknown_running_commit_starts_unit(
-    stubs, tmp_path, monkeypatch, fact_kind
-):
+def test_merge_steps_unknown_running_commit_starts_unit(stubs, tmp_path, monkeypatch, fact_kind):
     repo = _repo(tmp_path / "operator")
     old = _commit(repo, {"README.md": "base\n"})
     new = _commit(repo, {"docs/notes.md": "documentation only\n"})
@@ -358,9 +367,7 @@ def test_merge_steps_unknown_running_commit_starts_unit(
     assert len(_calls(stubs.markers["systemd-run"])) == 1
 
 
-def test_merge_steps_failed_first_adoption_keeps_later_merges_due(
-    stubs, tmp_path, monkeypatch
-):
+def test_merge_steps_failed_first_adoption_keeps_later_merges_due(stubs, tmp_path, monkeypatch):
     repo = _repo(tmp_path / "operator")
     base = _commit(repo, {"README.md": "base\n", "src/core.py": "v1\n"})
     intake = _commit(repo, {"src/server.py": "v1\n"})
@@ -390,7 +397,7 @@ NOW = 1_800_000_000.0
 
 def _idle_root(tmp_path: Path) -> Path:
     root = tmp_path / "idle-root"
-    (root / ".local" / "operator").mkdir(parents=True)
+    _ensure_idle_sources(root)
     return root
 
 
@@ -437,6 +444,14 @@ def _idle_root(tmp_path: Path) -> Path:
             {"state": "filling"},
             False,
         ),
+        (
+            {"at": NOW - 2000},
+            False,
+        ),
+        (
+            {"state": "other", "at": NOW - 2000},
+            False,
+        ),
     ],
 )
 def test_merge_steps_idle_snapshot_claim_cases(
@@ -444,7 +459,6 @@ def test_merge_steps_idle_snapshot_claim_cases(
 ):
     root = _idle_root(tmp_path)
     claims = root / ".local" / "operator" / "claims"
-    claims.mkdir()
     payload = dict(claim)
     for field in ("at", "reopened_at"):
         if isinstance(payload.get(field), (int, float)):
@@ -464,7 +478,6 @@ def test_merge_steps_idle_snapshot_unreadable_claim_is_not_idle(
 ):
     root = _idle_root(tmp_path)
     claims = root / ".local" / "operator" / "claims"
-    claims.mkdir()
     (claims / "broken.json").mkdir()
     monkeypatch.setattr(adopt_module, "_read_stats", lambda: {"discovering": False})
     monkeypatch.setattr(adopt_module, "_now", lambda: NOW)
@@ -477,7 +490,7 @@ def test_merge_steps_idle_snapshot_unreadable_claim_is_not_idle(
 @pytest.mark.parametrize(
     "case,expected",
     [
-        ("missing", True),
+        ("missing", False),
         ("recent", False),
         ("old", True),
         ("directory", False),
@@ -488,13 +501,16 @@ def test_merge_steps_idle_snapshot_linkedin_log_cases(
 ):
     root = _idle_root(tmp_path)
     log = root / ".local" / "operator" / "linkedin-log.md"
-    if case == "recent":
+    if case == "missing":
+        log.unlink()
+    elif case == "recent":
         log.write_text("synthetic row\n", encoding="utf-8")
         os.utime(log, (NOW - 60, NOW - 60))
     elif case == "old":
         log.write_text("synthetic row\n", encoding="utf-8")
         os.utime(log, (NOW - 2000, NOW - 2000))
     elif case == "directory":
+        log.unlink()
         log.mkdir()
     monkeypatch.setattr(adopt_module, "_read_stats", lambda: {"discovering": False})
     monkeypatch.setattr(adopt_module, "_now", lambda: NOW)
@@ -503,6 +519,32 @@ def test_merge_steps_idle_snapshot_linkedin_log_cases(
     assert ok is expected
     if not expected:
         assert "linkedin-log" in condition
+
+
+def test_merge_steps_idle_snapshot_missing_sources_are_not_idle(
+    adopt_module, tmp_path, monkeypatch
+):
+    root = tmp_path / "idle-sources"
+    operator = root / ".local" / "operator"
+    claims = operator / "claims"
+    log = operator / "linkedin-log.md"
+    monkeypatch.setattr(adopt_module, "_read_stats", lambda: {"discovering": False})
+    monkeypatch.setattr(adopt_module, "_now", lambda: NOW)
+
+    # Empty readable claims and an old readable log are idle.
+    _ensure_idle_sources(root)
+    assert adopt_module.idle_snapshot(root) == (True, None)
+
+    # A missing claims directory is not an empty readable directory.
+    claims.rmdir()
+    ok, condition = adopt_module.idle_snapshot(root)
+    assert ok is False and "claim store" in condition
+
+    # Recreate claims, then remove the log: absence is unreadable, not idle.
+    claims.mkdir()
+    log.unlink()
+    ok, condition = adopt_module.idle_snapshot(root)
+    assert ok is False and "linkedin-log" in condition
 
 
 @pytest.mark.parametrize(
@@ -561,6 +603,7 @@ def _unit_repo(tmp_path, files_by_commit):
     commits = []
     for files in files_by_commit:
         commits.append(_commit(repo, files))
+    _ensure_idle_sources(repo)
     return repo, commits
 
 
@@ -586,9 +629,7 @@ def test_merge_steps_unit_clean_adoption_writes_fact_after_healthy_restart(
 
     assert adopt_module.run_unit(repo) == 0
     assert _calls(stubs.markers["uv"]) == [["sync", "--locked"]]
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     assert _calls(stubs.markers["systemd-run"]) == []
     assert fact.read_text().strip() == new
     assert stats[0] == clock.time - 91
@@ -629,22 +670,13 @@ def test_merge_steps_unit_health_failure_times_out_without_fact(
         monkeypatch,
         adopt_module,
         clock,
-        lambda idx, t: (
-            {"discovering": False}
-            if idx == 0
-            else {"workers_down": ["daemon"]}
-        ),
+        lambda idx, t: {"discovering": False} if idx == 0 else {"workers_down": ["daemon"]},
     )
 
     assert adopt_module.run_unit(repo) == 1
     assert len(stats) > 2
-    assert all(
-        started - stats[0] > 90 and started - stats[0] <= 300
-        for started in stats[1:]
-    )
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert all(started - stats[0] > 90 and started - stats[0] <= 300 for started in stats[1:])
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     started = _calls(stubs.markers["systemd-run"])
     assert len(started) == 1
     assert str(repo / ".local" / "operator" / "notify_lead.sh") in started[0]
@@ -874,7 +906,7 @@ def test_merge_steps_busy_window_waits_until_claim_is_old(
     clock = FakeClock(start=1_700_000_000.0)
     _install_clock(monkeypatch, adopt_module, clock)
     claims = repo / ".local" / "operator" / "claims"
-    claims.mkdir()
+    claims.mkdir(exist_ok=True)
     (claims / "one.json").write_text(
         json.dumps(
             {
@@ -893,9 +925,7 @@ def test_merge_steps_busy_window_waits_until_claim_is_old(
     )
 
     assert adopt_module.run_unit(repo) == 0
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     assert fact.read_text().strip() == new
     # 15 failed minute-spaced readings while the claim is young, then the
     # restart and the 90-second-old heartbeat wait before the fact is written.
@@ -911,6 +941,7 @@ def test_merge_steps_lock_change_during_the_wait_reruns_uv(
     later = _commit(repo, {"uv.lock": "b\n"})
     _git(repo, "reset", "--hard", "-q", start)
     fact = _write_fact(repo, old)
+    _ensure_idle_sources(repo)
     clock = FakeClock()
     changed = {"done": False}
 
@@ -926,17 +957,13 @@ def test_merge_steps_lock_change_during_the_wait_reruns_uv(
         adopt_module,
         clock,
         lambda idx, t: (
-            {"discovering": True}
-            if idx == 0
-            else {"discovering": False, "workers_down": []}
+            {"discovering": True} if idx == 0 else {"discovering": False, "workers_down": []}
         ),
     )
 
     assert adopt_module.run_unit(repo) == 0
     assert _calls(stubs.markers["uv"]) == [["sync", "--locked"], ["sync", "--locked"]]
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     assert fact.read_text().strip() == later
 
 
@@ -965,24 +992,18 @@ def test_merge_steps_merge_during_the_wait_intake_makes_canary_run_again(
         adopt_module,
         clock,
         lambda idx, t: (
-            {"discovering": True}
-            if idx == 0
-            else {"discovering": False, "workers_down": []}
+            {"discovering": True} if idx == 0 else {"discovering": False, "workers_down": []}
         ),
     )
 
     assert adopt_module.run_unit(repo) == 0
     assert len(_calls(stubs.markers["uv"])) == 2
     assert len(_calls(canary_marker)) == 2
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     assert fact.read_text().strip() == later
 
 
-def test_merge_steps_merge_during_canary_repeats_canary(
-    adopt_module, stubs, tmp_path, monkeypatch
-):
+def test_merge_steps_merge_during_canary_repeats_canary(adopt_module, stubs, tmp_path, monkeypatch):
     repo = _repo(tmp_path / "operator")
     old = _commit(repo, {"README.md": "base\n", "src/server.py": "v1\n"})
     start = _commit(repo, {"src/server.py": "v2\n"})
@@ -1003,9 +1024,7 @@ def test_merge_steps_merge_during_canary_repeats_canary(
     assert adopt_module.run_unit(repo) == 0
     assert len(_calls(stubs.markers["uv"])) == 2
     assert len(_calls(canary_marker)) == 2
-    assert _calls(stubs.markers["systemctl"]) == [
-        ["--user", "restart", "appliedin.service"]
-    ]
+    assert _calls(stubs.markers["systemctl"]) == [["--user", "restart", "appliedin.service"]]
     assert fact.read_text().strip() == later
 
 
@@ -1039,6 +1058,50 @@ def test_merge_steps_merge_during_restart_is_handled_next(
     monkeypatch.setattr(adopt_module, "_write_fact", record_write)
 
     assert adopt_module.run_unit(repo) == 0
+    assert len(_calls(stubs.markers["uv"])) == 2
+    assert len(_calls(canary_marker)) == 1
+    assert len(_calls(stubs.markers["systemctl"])) == 2
+    assert writes == [start, later]
+    assert fact.read_text().strip() == later
+
+
+def test_merge_steps_late_idle_resets_after_healthy_restart_fact(
+    adopt_module, stubs, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(adopt_module, "IDLE_LIMIT_SECONDS", 300)
+    repo = _repo(tmp_path / "operator")
+    old = _commit(repo, {"README.md": "base\n", "src/core.py": "v1\n"})
+    start = _commit(repo, {"src/core.py": "v2\n"})
+    later = _commit(repo, {"src/tools/jd.py": "v2\n"})
+    _git(repo, "reset", "--hard", "-q", start)
+    fact = _write_fact(repo, old)
+    canary_marker = _install_canary(repo, tmp_path, monkeypatch)
+    hook = f"git -C {shlex.quote(str(repo))} reset --hard -q {later}"
+    monkeypatch.setenv("MERGE_STEPS_SYSTEMCTL_HOOK", hook)
+    clock = FakeClock()
+    _install_clock(monkeypatch, adopt_module, clock)
+    _install_stats(
+        monkeypatch,
+        adopt_module,
+        clock,
+        lambda idx, t: (
+            {"discovering": True} if idx < 4 else {"discovering": False, "workers_down": []}
+        ),
+    )
+    writes: list[str] = []
+    original_write = adopt_module._write_fact
+
+    def record_write(root, commit):
+        writes.append(commit)
+        original_write(root, commit)
+
+    monkeypatch.setattr(adopt_module, "_write_fact", record_write)
+
+    assert adopt_module.run_unit(repo) == 0
+    # The first idle wait opened at t=240 of a 300s allowance and the 91s
+    # health wait crossed it; recording `start` closed that window, so the
+    # newer commit still gets a full timeout and a fresh idle reading.
+    assert clock.time == pytest.approx(1_700_000_000.0 + 240 + 91 + 91)
     assert len(_calls(stubs.markers["uv"])) == 2
     assert len(_calls(canary_marker)) == 1
     assert len(_calls(stubs.markers["systemctl"])) == 2
@@ -1128,9 +1191,7 @@ def test_merge_steps_idle_limit_names_last_failing_condition(adopt_module, tmp_p
     assert clock.time == pytest.approx(120.0)
 
 
-def test_merge_steps_notifier_failure_keeps_exit_code(
-    adopt_module, stubs, tmp_path, monkeypatch
-):
+def test_merge_steps_notifier_failure_keeps_exit_code(adopt_module, stubs, tmp_path, monkeypatch):
     repo, (old, new) = _unit_repo(
         tmp_path,
         [

@@ -297,6 +297,16 @@ or "The rule that outranks the rest" in `CLAUDE.md`.
 
 ### Local adoption (merge agent, primary checkout)
 
+A normal merge in this repository is carried out by `scripts/orch-merge-steps`
+(run by the orch merge run). Its `adopt` step runs `uv sync --locked` when
+`uv.lock` or `pyproject.toml` changed between the two landed commits, then
+starts the detached transient user unit `appliedin-adopt` when `src/` or `web/`
+changed from `.local/operator/daemon-adopted-sha` to `HEAD`, or when that fact
+is missing or does not name a readable commit. "Not idle, restart pending" is a
+normal state: the unit waits up to 24 hours and notifies the architect through
+`.local/operator/notify_lead.sh` on failure. The merge agent, which starts only
+after a failed step, follows this section.
+
 1. Adopt `main` with `git merge --ff-only` (dirty or diverged: report, never
    force). Never stage, stash, reset, clean or revert operator files:
    `config/watchlist.yaml`, `config/preferences.yaml`, `.local/`, `.env*`,
@@ -304,17 +314,29 @@ or "The rule that outranks the rest" in `CLAUDE.md`.
 2. `uv sync --locked` when `uv.lock` or `pyproject.toml` changed.
 3. A change under `src/` or `web/` needs a daemon restart (no hot reload).
    Restart only with `systemctl --user restart appliedin.service`, and only when
-   all hold: (a) no tracked application in filling or submit-clicked changed in
-   the last 15 min; (b) no discovery scan is running; (c) LinkedIn has no open
-   claim and no unfinished `linkedin-log` row from the last 15 min. Not idle:
-   leave the merge adopted, do not restart, report "restart pending" to the
+   one snapshot reading taken immediately before holds all: (a) `/stats`
+   `discovering` is false (`scan_active` is not the signal); (b) no claim in
+   `.local/operator/claims/*.json` in `filling` or `submit-clicked` has `at` or
+   `reopened_at` within the last 15 minutes, and no `linkedin` claim is in
+   `filling` of any age; (c) `.local/operator/linkedin-log.md` has not changed
+   within the last 15 minutes. Unreadable facts count as not idle, and the next
+   reading follows about a minute later. This is a snapshot check: work that
+   starts between the reading and the restart is not excluded. Not idle: leave
+   the merge adopted, do not restart, report "restart pending" to the
    orchestrator. Never stop or restart the BrowserSkill daemon (`bsk`).
-4. A change to `src/server.py` intake or `src/tools/jd.py` identity: run
-   `python3 -I .local/operator/intake-canary.py --compare` before the restart;
-   exit 1 holds the restart, exit 2 is an infrastructure failure. Report either.
-5. After a restart: `curl -s 127.0.0.1:8788/stats` must show
-   `workers_down: []`; report the observed value. Never request
-   `/applications?limit=5000`.
+4. A change to `src/server.py` intake or `src/tools/jd.py` identity, or an
+   unknown running commit: run
+   `.venv/bin/python -I .local/operator/intake-canary.py --compare .local/operator/intake-canary-baseline.json`
+   before the restart; exit 1 holds the restart, exit 2 is an infrastructure
+   failure, and a missing file or other nonzero exit also holds it. Report
+   either.
+5. After a restart: a `/stats` reading started more than 90 seconds and at most
+   5 minutes after the restart (with a 60-second request timeout) must show
+   `workers_down: []`; until then repeat a failed or unhealthy reading. An
+   earlier reading can still show the previous daemon's heartbeat, which stays
+   valid for 90 seconds. Report the observed value and write
+   `.local/operator/daemon-adopted-sha` only after a healthy reading. Never
+   request `/applications?limit=5000`.
 6. A train with several members restarts once, after adopting the train SHA.
 
 <!-- orch-policy:start -->

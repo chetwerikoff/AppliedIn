@@ -186,7 +186,7 @@ def _api_url(url: str):
 def _workday_external_url_binds(candidate: object, requested: str,
                                 external: str) -> bool:
     """An externalUrl may bind only the requested Workday posting."""
-    if not isinstance(candidate, str):
+    if not isinstance(candidate, str) or not _valid_reader_url(candidate):
         return False
     parsed = _api_url(candidate)
     if parsed is None or parsed[0] != "workday":
@@ -584,10 +584,10 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
             if manual_intake and not bound:
                 # A stamped request URL cannot verify a foreign detail body.
                 return None
-            top_company = payload.get("hiringOrganization")
-            if isinstance(top_company, dict):
-                top_company = top_company.get("name")
-            else:
+            top_employer = payload.get("hiringOrganization")
+            top_company = (top_employer.get("name")
+                           if isinstance(top_employer, dict) else None)
+            if not isinstance(top_company, str):
                 top_company = None
             candidates = (info.get("hiringOrganization"), info.get("companyName"),
                           top_company)

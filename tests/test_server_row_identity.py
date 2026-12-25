@@ -2485,6 +2485,10 @@ def test_workday_external_url_response_endpoint_mismatch_refuses_manual_intake(
         {"hiringOrganization": {"name": "Example Co"}},
         id="contradicting-employers"),
     pytest.param({"externalUrl": _WORKDAY_URL}, {}, id="missing-employer"),
+    pytest.param(
+        {"externalUrl": _WORKDAY_URL},
+        {"hiringOrganization": {"name": {"name": "Example Co"}}},
+        id="nested-object-employer"),
 ])
 def test_workday_live_shape_employer_conflict_or_missing_has_no_native_identity(
         env, native_transport, job_patch, payload_patch):

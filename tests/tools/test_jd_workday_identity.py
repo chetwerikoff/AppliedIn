@@ -187,6 +187,10 @@ def test_workday_external_url_binds_case_locale_query_fragment(
     pytest.param(URL, EXTERNAL, "", id="malformed-empty"),
     pytest.param(
         URL, EXTERNAL,
+        ROOT + "/External/job/Role_R-\t123456-1",
+        id="malformed-embedded-tab"),
+    pytest.param(
+        URL, EXTERNAL,
         ROOT + "/External/job/../../Role_R-123456-1",
         id="malformed-traversal"),
     pytest.param(URL, EXTERNAL, ROOT + "/External/job", id="malformed-path"),
@@ -345,6 +349,9 @@ def test_workday_contradicting_employer_names_give_no_native_identity(
                  id="empty-top-employer"),
     pytest.param({"external_url": URL, "top_employer": "Example Co"},
                  id="top-employer-not-an-object"),
+    pytest.param(
+        {"external_url": URL, "top_employer": {"name": {"name": EMPLOYER}}},
+        id="nested-object-top-employer"),
     pytest.param({"external_url": URL, "info_employer": None},
                  id="null-info-employer"),
     pytest.param({"external_path": EXTERNAL},

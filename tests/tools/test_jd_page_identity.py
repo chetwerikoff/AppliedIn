@@ -129,10 +129,21 @@ def test_workday_short_url_is_a_exact_native_destination():
     assert parsed[3].endswith("/wday/cxs/example-co/example/job/ROLE-1")
     assert parsed[4]["tenant"] == "example-co"
     assert parsed[4]["site"] == "example"
+    for decorated in (
+        "https://example-co.wd3.myworkdayjobs.com/example/job/ROLE-1?x=1",
+        "https://example-co.wd3.myworkdayjobs.com/example/job/ROLE-1?source=LinkedIn",
+        "https://example-co.wd3.myworkdayjobs.com/example/job/ROLE-1#details",
+    ):
+        parsed = jd._api_url(decorated)
+        assert parsed is not None
+        assert parsed[0] == "workday"
+        assert parsed[1] == decorated
+        assert parsed[3] == (
+            "https://example-co.wd3.myworkdayjobs.com/wday/cxs/"
+            "example-co/example/job/ROLE-1")
     for bad in (
         "https://example-co.wd3.myworkdayjobs.com/example/job",
         "https://example-co.wd3.myworkdayjobs.com/example/job/../../ROLE-1",
-        "https://other.wd3.myworkdayjobs.com/example/job/ROLE-1?x=1",
     ):
         assert jd._api_url(bad) is None
 

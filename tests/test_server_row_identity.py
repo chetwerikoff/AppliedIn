@@ -1551,7 +1551,8 @@ def native_transport(env, monkeypatch):
                 wrong_effective=False, page_redirect=False,
                 page_posting_patch=None, extra_page_postings=(),
                 page_roundtrip=False, og_title=None, url_less=False,
-                extra_page_scripts=(), foreign_page_url=None):
+                extra_page_scripts=(), foreign_page_url=None,
+                drop_job_fields=(), payload_patch=None):
         source = urlsplit(url)
         org = source.path.split("/")[1]
         job_id = source.path.rstrip("/").rsplit("/", 1)[-1]
@@ -1587,8 +1588,11 @@ def native_transport(env, monkeypatch):
                       "jobReqId": "SYNTHETIC-REQ-9", "title": title,
                       "hiringOrganization": {"name": employer},
                       "jobDescription": html}
+            for key in drop_job_fields:
+                record.pop(key, None)
             record.update(job_patch or {})
             payload = {"jobPostingInfo": record}
+            payload.update(payload_patch or {})
         elif ats == "workable":
             endpoint = f"https://apply.workable.com/api/v1/widget/accounts/{org}?details=true"
             account_endpoint = f"https://apply.workable.com/api/v1/accounts/{org}"
@@ -2337,8 +2341,20 @@ def test_workable_hidden_text_cannot_mint_native_proof(env, native_transport, va
 # posting path. Tenant branding is deliberately different from the employer.
 _WORKDAY_ROOT = "https://synthetic-tenant.wd3.myworkdayjobs.com"
 _WORKDAY_URL = _WORKDAY_ROOT + "/External/job/Role_R-123456-1"
+_WORKDAY_ENDPOINT = (
+    _WORKDAY_ROOT + "/wday/cxs/synthetic-tenant/External/job/Role_R-123456-1")
 _WORKDAY_PAGE_TITLE = "Synthetic Page Role"
 _WORKDAY_PAGE_COMPANY = "Example Page Co"
+
+
+def _live_workday_detail(native_transport, url, external_url, **kwargs):
+    """Install the live detail shape: externalUrl and top-level employer only."""
+    return native_transport(
+        url, "workday",
+        drop_job_fields=("externalPath", "hiringOrganization"),
+        job_patch={"externalUrl": external_url},
+        payload_patch={"hiringOrganization": {"name": "Example Co"}},
+        **kwargs)
 
 
 @pytest.mark.parametrize(("path", "external"), [
@@ -2368,6 +2384,131 @@ def test_workday_exact_native_record_admits_without_page(
     _assert_native_intake(env, url, "workday", result)
     assert env.tracking.rows[result["pk"]]["jd_text"] == ordinary["text"]
     assert requests == [endpoint]
+
+
+def test_workday_external_url_only_live_shape_admits_without_page(
+        env, native_transport):
+    requests, endpoint = _live_workday_detail(
+        native_transport, _WORKDAY_URL, _WORKDAY_URL)
+    assert endpoint == _WORKDAY_ENDPOINT
+    ordinary = jd.fetch_jd_meta(_WORKDAY_URL)
+    assert requests == [endpoint]
+    assert ordinary["source_kind"] == "ats_html"
+    assert ordinary["source_url"] == _WORKDAY_URL
+    assert ordinary["title"] == _NATIVE_TITLE
+    assert ordinary["company"] == "Example Co"
+    assert ordinary["native_record_identity"] == {
+        "source_url": _WORKDAY_URL, "company": "Example Co",
+        "title": _NATIVE_TITLE}
+    assert pg.valid(ordinary["text"], ordinary["posting_guard"])
+    assert jd.matched_source_witness({"jd_url": _WORKDAY_URL}, ordinary)
+    requests.clear()
+    result = _apply(env, _WORKDAY_URL).json()
+    _assert_native_intake(env, _WORKDAY_URL, "workday", result)
+    assert env.tracking.rows[result["pk"]]["jd_text"] == ordinary["text"]
+    assert requests == [endpoint]
+
+
+@pytest.mark.parametrize(("url", "external_url"), [
+    pytest.param(_WORKDAY_ROOT + "/External/job/Role_R-123456-1",
+                 _WORKDAY_ROOT + "/external/job/Role_R-123456-1",
+                 id="site-letter-case"),
+    pytest.param(_WORKDAY_ROOT + "/en-US/External/job/Role_R-123456-1",
+                 _WORKDAY_URL, id="request-locale"),
+    pytest.param(_WORKDAY_ROOT + "/en-US/External/job/Role_R-123456-1",
+                 _WORKDAY_ROOT + "/en-US/External/job/Role_R-123456-1",
+                 id="localized-both"),
+    pytest.param(_WORKDAY_URL,
+                 _WORKDAY_ROOT + "/en-US/external/job/Role_R-123456-1",
+                 id="external-locale-and-site-case"),
+    pytest.param(_WORKDAY_URL + "?source=LinkedIn", _WORKDAY_URL,
+                 id="request-query"),
+    pytest.param(_WORKDAY_URL + "#apply", _WORKDAY_URL,
+                 id="request-fragment"),
+])
+def test_workday_external_url_accepts_case_locale_query_fragment(
+        env, native_transport, url, external_url):
+    requests, endpoint = _live_workday_detail(native_transport, url, external_url)
+    assert endpoint == _WORKDAY_ENDPOINT
+    ordinary = jd.fetch_jd_meta(url)
+    assert requests == [endpoint]
+    assert ordinary["source_kind"] == "ats_html"
+    assert ordinary["source_url"] == url
+    assert ordinary["title"] == _NATIVE_TITLE
+    assert ordinary["company"] == "Example Co"
+    assert ordinary["native_record_identity"] == {
+        "source_url": url, "company": "Example Co", "title": _NATIVE_TITLE}
+    assert jd.matched_source_witness({"jd_url": url}, ordinary)
+    requests.clear()
+    result = _apply(env, url).json()
+    _assert_native_intake(env, url, "workday", result)
+    assert env.tracking.rows[result["pk"]]["jd_url"] == url
+    assert requests == [endpoint]
+
+
+def test_workday_matching_external_path_counts_top_level_employer(
+        env, native_transport):
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday",
+        drop_job_fields=("hiringOrganization",),
+        payload_patch={"hiringOrganization": {"name": "Example Co"}})
+    assert endpoint == _WORKDAY_ENDPOINT
+    result = _apply(env, _WORKDAY_URL).json()
+    _assert_native_intake(env, _WORKDAY_URL, "workday", result)
+    assert requests == [endpoint]
+
+
+def test_workday_external_url_response_endpoint_mismatch_refuses_manual_intake(
+        env, native_transport):
+    requests, endpoint = _live_workday_detail(
+        native_transport, _WORKDAY_URL, _WORKDAY_URL, wrong_effective=True)
+    assert endpoint == _WORKDAY_ENDPOINT
+    ordinary = jd.fetch_jd_meta(_WORKDAY_URL)
+    assert requests == [endpoint]
+    assert ordinary["source_kind"] == "ats_html"
+    assert ordinary["source_url"] == _WORKDAY_URL
+    assert ordinary["title"] == _NATIVE_TITLE
+    assert "native_record_identity" not in ordinary
+    requests.clear()
+    assert _apply(env, _WORKDAY_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert requests == [endpoint, _WORKDAY_URL]
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
+
+
+@pytest.mark.parametrize(("job_patch", "payload_patch"), [
+    pytest.param(
+        {"externalUrl": _WORKDAY_URL,
+         "hiringOrganization": {"name": "Other Synthetic Co"}},
+        {"hiringOrganization": {"name": "Example Co"}},
+        id="contradicting-employers"),
+    pytest.param({"externalUrl": _WORKDAY_URL}, {}, id="missing-employer"),
+    pytest.param(
+        {"externalUrl": _WORKDAY_URL},
+        {"hiringOrganization": {"name": {"name": "Example Co"}}},
+        id="nested-object-employer"),
+])
+def test_workday_live_shape_employer_conflict_or_missing_has_no_native_identity(
+        env, native_transport, job_patch, payload_patch):
+    requests, endpoint = native_transport(
+        _WORKDAY_URL, "workday",
+        drop_job_fields=("externalPath", "hiringOrganization"),
+        job_patch=job_patch, payload_patch=payload_patch)
+    assert endpoint == _WORKDAY_ENDPOINT
+    ordinary = jd.fetch_jd_meta(_WORKDAY_URL)
+    assert requests == [endpoint]
+    assert ordinary["source_kind"] == "ats_html"
+    assert ordinary["title"] == _NATIVE_TITLE
+    assert "native_record_identity" not in ordinary
+    requests.clear()
+    assert _apply(env, _WORKDAY_URL).json() == {
+        "ok": False, "error": "posting_identity_unresolved"}
+    assert requests == [endpoint, _WORKDAY_URL]
+    assert not env.tracking.rows and not env.runs
+    assert not env.tracking.guard_calls and not env.tracking.metadata_calls
+    assert not env.tracking.status_calls
 
 
 _WORKDAY_INVALID = [

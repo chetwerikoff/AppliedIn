@@ -112,13 +112,15 @@ def _api_url(url: str):
         p = urlsplit(url)
         host = (p.hostname or "").lower()
         if (p.scheme != "https" or p.username is not None or p.password is not None
-                or p.port not in (None, 443) or p.query or p.fragment
+                or p.port not in (None, 443)
                 or "%" in p.path or "\\" in p.path or "//" in p.path):
             return None
         parts = p.path.strip("/").split("/")
         if any(not token or token in {".", ".."} for token in parts):
             return None
         if host.endswith(".myworkdayjobs.com"):
+            # Workday links often carry tracking queries or anchors; the
+            # fixed CXS endpoint never receives them and keeps the source URL.
             tenant, dot, region = host.partition(".")
             if not dot or not re.fullmatch(r"wd\d+", region.removesuffix(".myworkdayjobs.com")):
                 return None
@@ -135,6 +137,8 @@ def _api_url(url: str):
                     (f"https://{tenant}.{region}.myworkdayjobs.com/"
                      f"wday/cxs/{tenant}/{site}/job/" + "/".join(parts[2:])),
                     {"tenant": tenant, "site": site, "external": external, "locale": locale})
+        if p.query or p.fragment:
+            return None
         if host.endswith(".bamboohr.com") and host.count(".") == 2:
             tenant = host.removesuffix(".bamboohr.com")
             if (not _ATS_TOKEN.fullmatch(tenant) or len(parts) != 2
@@ -177,6 +181,28 @@ def _api_url(url: str):
     except (ValueError, IndexError):
         return None
     return None
+
+
+def _workday_external_url_binds(candidate: object, requested: str,
+                                external: str) -> bool:
+    """An externalUrl may bind only the requested Workday posting."""
+    if not isinstance(candidate, str):
+        return False
+    parsed = _api_url(candidate)
+    if parsed is None or parsed[0] != "workday":
+        return False
+    try:
+        if ((urlsplit(candidate).hostname or "").lower()
+                != (urlsplit(requested).hostname or "").lower()):
+            return False
+    except ValueError:
+        return False
+    candidate_parts = parsed[2].strip("/").split("/")
+    requested_parts = external.strip("/").split("/")
+    return (bool(candidate_parts) and bool(requested_parts)
+            and len(candidate_parts) == len(requested_parts)
+            and candidate_parts[0].casefold() == requested_parts[0].casefold()
+            and candidate_parts[1:] == requested_parts[1:])
 
 
 def _workable_start(deadline: float) -> bool:
@@ -534,13 +560,23 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
             return None
         if vendor == "workday":
             info = payload.get("jobPostingInfo") if isinstance(payload, dict) else None
-            if not isinstance(info, dict) or info.get("externalPath") != external:
+            if not isinstance(info, dict):
+                return None
+            external_path = info.get("externalPath")
+            external_url = info.get("externalUrl")
+            if external_path is None and external_url is None:
+                return None
+            if external_path is not None and external_path != external:
+                return None
+            if (external_url is not None
+                    and not _workday_external_url_binds(external_url, original, external)):
                 return None
             body = info.get("jobDescription")
             fragments = [body] if isinstance(body, str) else []
-            # The fixed endpoint plus exact externalPath binds the record. A
-            # Workday URL's slug is not necessarily its separate jobReqId.
-            # The current URL grammar exposes no independent requisition ID.
+            # The fixed endpoint plus a matching externalPath or externalUrl
+            # binds the record. A Workday URL's slug is not necessarily its
+            # separate jobReqId. The current URL grammar exposes no independent
+            # requisition ID.
             try:
                 bound = str(response.url) == endpoint
             except (AttributeError, RuntimeError, TypeError, ValueError):
@@ -548,22 +584,31 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
             if manual_intake and not bound:
                 # A stamped request URL cannot verify a foreign detail body.
                 return None
+            top_company = payload.get("hiringOrganization")
+            if isinstance(top_company, dict):
+                top_company = top_company.get("name")
+            else:
+                top_company = None
+            candidates = (info.get("hiringOrganization"), info.get("companyName"),
+                          top_company)
+            company = next((name for value in candidates
+                            if (name := _employer_name(value))), "")
             result = _api_meta(original, str(info.get("title") or ""), fragments,
-                               company=info.get("hiringOrganization") or info.get("companyName"))
+                               company=company)
             if (result is not None and bound
                     and "hidden_text_retained" not in result["posting_guard"].get("reasons", [])
                     and not _unreadable(result["text"])
                     and not is_removal_notice(result["text"])):
-                # Both alternatives are posting-owned fields. Contradictory
-                # usable employer names are not a complete native witness.
-                pairs = [_posting_identity_pair(info.get(field), info.get("title"))
-                         for field in ("hiringOrganization", "companyName")]
+                # Posting-owned fields, including the top-level employer.
+                # Contradictory usable employer names are not a complete witness.
+                pairs = [_posting_identity_pair(value, info.get("title"))
+                         for value in candidates]
                 pairs = [pair for pair in pairs if all(pair)]
                 if pairs and all(pair[0].casefold() == pairs[0][0].casefold()
                                  for pair in pairs):
-                    company, title = pairs[0]
+                    company_name, title = pairs[0]
                     result["native_record_identity"] = {
-                        "source_url": original, "company": company, "title": title}
+                        "source_url": original, "company": company_name, "title": title}
             return result
         if vendor == "bamboohr":
             opening = ((payload.get("result") or {}).get("jobOpening")

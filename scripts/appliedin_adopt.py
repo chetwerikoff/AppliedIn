@@ -47,6 +47,11 @@ RESTART_PATHS = ("src", "web")
 STEP3_PATHS = (*INTAKE_PATHS, *LOCK_PATHS)
 
 IDLE_WINDOW_SECONDS = 15 * 60
+# A LinkedIn Easy Apply form takes minutes. An old parked claim in `filling`
+# must not hold the idle window forever; `linkedin-log.md` still covers an
+# agent at work. `closed-by-lead` is a settled state like `recorded`.
+LINKEDIN_FILLING_OPEN_SECONDS = 2 * 60 * 60
+SETTLED_CLAIM_STATES = ("recorded", "closed-by-lead")
 IDLE_RETRY_SECONDS = 60
 IDLE_LIMIT_SECONDS = 24 * 60 * 60
 HEARTBEAT_WAIT_SECONDS = 90
@@ -215,21 +220,28 @@ def _check_claims(root: Path, now: float) -> tuple[bool, str | None]:
         if not isinstance(claim, dict):
             return False, "claim file unreadable"
         state = claim.get("state")
-        if state == "recorded":
+        if state in SETTLED_CLAIM_STATES:
             continue
         if state not in ("filling", "submit-clicked"):
             return False, "claim state unreadable"
-        if state == "filling" and _is_linkedin_claim(claim):
-            return False, "linkedin claim in filling"
         timestamps: list[float] = []
+        parsed_times: dict[str, float] = {}
         for field in CLAIM_TIME_FIELDS:
             if field in claim and claim[field] is not None:
                 parsed = _parse_timestamp(claim[field])
                 if parsed is None:
                     return False, "claim timestamp unreadable"
                 timestamps.append(parsed)
+                parsed_times[field] = parsed
         if not timestamps:
             return False, "claim timestamp unreadable"
+        if state == "filling" and _is_linkedin_claim(claim):
+            for field in ("at", "reopened_at"):
+                if (
+                    field in parsed_times
+                    and now - parsed_times[field] < LINKEDIN_FILLING_OPEN_SECONDS
+                ):
+                    return False, "linkedin claim in filling"
         if any(now - timestamp < IDLE_WINDOW_SECONDS for timestamp in timestamps):
             return False, "claim in filling or submit-clicked changed within 15 minutes"
     return True, None

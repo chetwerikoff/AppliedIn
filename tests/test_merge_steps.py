@@ -424,17 +424,65 @@ def _idle_root(tmp_path: Path) -> Path:
             {"state": "submit-clicked", "at": NOW - 2000, "reopened_at": NOW - 2000},
             True,
         ),
-        (
+        pytest.param(
             {"state": "filling", "at": NOW - 5000, "board": "linkedin"},
             False,
+            id="linkedin-filled-83-minutes-ago",
         ),
-        (
+        pytest.param(
+            {"state": "filling", "at": NOW - 11 * 24 * 60 * 60, "board": "linkedin"},
+            True,
+            id="linkedin-filled-11-days-ago",
+        ),
+        pytest.param(
+            {"state": "filling", "at": NOW - 30 * 60, "ats": "linkedin"},
+            False,
+            id="linkedin-filled-30-minutes-ago",
+        ),
+        pytest.param(
+            {"state": "filling", "at": NOW - 90 * 60, "site": "linkedin"},
+            False,
+            id="linkedin-filled-90-minutes-ago",
+        ),
+        pytest.param(
+            {
+                "state": "filling",
+                "at": NOW - 11 * 24 * 60 * 60,
+                "reopened_at": NOW - 30 * 60,
+                "board": "linkedin",
+            },
+            False,
+            id="linkedin-reopened-within-2-hours",
+        ),
+        pytest.param(
+            {
+                "state": "filling",
+                "at": NOW - 11 * 24 * 60 * 60,
+                "reopened_at": "not-a-timestamp",
+                "board": "linkedin",
+            },
+            False,
+            id="linkedin-unreadable-reopened-at",
+        ),
+        pytest.param(
+            {"state": "closed-by-lead", "at": NOW - 60},
+            True,
+            id="closed-by-lead-is-settled",
+        ),
+        pytest.param(
+            {"state": "closed-by-lead", "at": NOW - 11 * 24 * 60 * 60},
+            True,
+            id="closed-by-lead-old-is-settled",
+        ),
+        pytest.param(
             {"state": "filling", "at": NOW - 5000, "ats": "linkedin"},
             False,
+            id="linkedin-ats-filled-83-minutes-ago",
         ),
-        (
+        pytest.param(
             {"state": "recorded", "at": NOW - 60},
             True,
+            id="recorded-is-settled",
         ),
         (
             {"state": "filling", "at": "not-a-timestamp"},

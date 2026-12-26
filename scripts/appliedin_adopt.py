@@ -49,8 +49,16 @@ STEP3_PATHS = (*INTAKE_PATHS, *LOCK_PATHS)
 IDLE_WINDOW_SECONDS = 15 * 60
 # A LinkedIn Easy Apply form takes minutes. An old parked claim in `filling`
 # must not hold the idle window forever; `linkedin-log.md` still covers an
-# agent at work. `closed-by-lead` is a settled state like `recorded`.
+# agent at work. `closed-by-lead` is a settled state like `recorded`. Board
+# claims carry `at`/`reopened_at`; submit_precheck writes
+# `started_at`/`reopen_not_sent_confirmed_at`; either format counts as open.
 LINKEDIN_FILLING_OPEN_SECONDS = 2 * 60 * 60
+LINKEDIN_FILLING_OPEN_FIELDS = (
+    "at",
+    "reopened_at",
+    "started_at",
+    "reopen_not_sent_confirmed_at",
+)
 SETTLED_CLAIM_STATES = ("recorded", "closed-by-lead")
 IDLE_RETRY_SECONDS = 60
 IDLE_LIMIT_SECONDS = 24 * 60 * 60
@@ -236,7 +244,7 @@ def _check_claims(root: Path, now: float) -> tuple[bool, str | None]:
         if not timestamps:
             return False, "claim timestamp unreadable"
         if state == "filling" and _is_linkedin_claim(claim):
-            for field in ("at", "reopened_at"):
+            for field in LINKEDIN_FILLING_OPEN_FIELDS:
                 if (
                     field in parsed_times
                     and now - parsed_times[field] < LINKEDIN_FILLING_OPEN_SECONDS

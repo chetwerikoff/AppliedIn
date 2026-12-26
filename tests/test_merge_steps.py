@@ -465,6 +465,62 @@ def _idle_root(tmp_path: Path) -> Path:
             id="linkedin-unreadable-reopened-at",
         ),
         pytest.param(
+            {
+                "pk": "example-co#candidate",
+                "board": "linkedin",
+                "agent_pid": "4242",
+                "state": "filling",
+                "started_at": NOW - 30 * 60,
+                "submit_clicked": False,
+            },
+            False,
+            id="precheck-started-linkedin-30-minutes-ago",
+        ),
+        pytest.param(
+            {
+                "pk": "example-co#candidate",
+                "board": "linkedin",
+                "agent_pid": "4242",
+                "state": "filling",
+                "started_at": NOW - 11 * 24 * 60 * 60,
+                "submit_clicked": False,
+            },
+            True,
+            id="precheck-started-linkedin-11-days-ago",
+        ),
+        pytest.param(
+            {
+                "pk": "example-co#candidate",
+                "board": "linkedin",
+                "agent_pid": "4242",
+                "state": "filling",
+                "started_at": NOW - 11 * 24 * 60 * 60,
+                "submit_clicked": False,
+                "previous_submit_clicked_at": NOW - 12 * 24 * 60 * 60,
+                "submit_click_attempted_before_reopen": True,
+                "reopen_not_sent_confirmed": True,
+                "reopen_not_sent_confirmed_at": NOW - 30 * 60,
+            },
+            False,
+            id="precheck-reopened-linkedin-30-minutes-ago",
+        ),
+        pytest.param(
+            {
+                "pk": "example-co#candidate",
+                "board": "linkedin",
+                "agent_pid": "4242",
+                "state": "filling",
+                "started_at": NOW - 11 * 24 * 60 * 60,
+                "submit_clicked": False,
+                "previous_submit_clicked_at": NOW - 12 * 24 * 60 * 60,
+                "submit_click_attempted_before_reopen": True,
+                "reopen_not_sent_confirmed": True,
+                "reopen_not_sent_confirmed_at": NOW - 11 * 24 * 60 * 60,
+            },
+            True,
+            id="precheck-reopened-linkedin-old",
+        ),
+        pytest.param(
             {"state": "closed-by-lead", "at": NOW - 60},
             True,
             id="closed-by-lead-is-settled",
@@ -508,7 +564,13 @@ def test_merge_steps_idle_snapshot_claim_cases(
     root = _idle_root(tmp_path)
     claims = root / ".local" / "operator" / "claims"
     payload = dict(claim)
-    for field in ("at", "reopened_at"):
+    for field in (
+        "at",
+        "reopened_at",
+        "started_at",
+        "reopen_not_sent_confirmed_at",
+        "previous_submit_clicked_at",
+    ):
         if isinstance(payload.get(field), (int, float)):
             payload[field] = _iso(payload[field])
     (claims / "claim.json").write_text(json.dumps(payload), encoding="utf-8")

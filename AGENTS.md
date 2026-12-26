@@ -324,7 +324,8 @@ commit, the running commit is unknown: both a restart and the canary are due.
    `discovering` is false (`scan_active` is not the signal); (b) no claim in
    `.local/operator/claims/*.json` in `filling` or `submit-clicked` has `at` or
    `reopened_at` within the last 15 minutes, and no `linkedin` claim is in
-   `filling` with `at` or `reopened_at` within the last 2 hours (`recorded` and
+   `filling` with `at`, `reopened_at`, `started_at`, or
+   `reopen_not_sent_confirmed_at` within the last 2 hours (`recorded` and
    `closed-by-lead` are settled; any other unknown state is not idle); (c)
    `.local/operator/linkedin-log.md` has not changed within the last 15 minutes.
    Unreadable facts count as not idle, and the next reading follows about a

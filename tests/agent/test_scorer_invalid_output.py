@@ -1237,3 +1237,228 @@ def test_run_job_precheck_checks_configured_stage_provider(harness, monkeypatch)
     result = _run(h)
     assert result.get("reason") != active.kind
     assert len(h.fake.requests) == 1
+
+
+_FALLBACK = "deepseek/deepseek-v4.1-flash"
+_MAIN = "chatgpt/gpt-5.4"
+
+
+@pytest.fixture
+def fallback_wire(harness, monkeypatch, tmp_path):
+    """Real preparation models over a fake transport, with a fallback configured."""
+    import json
+
+    import httpx
+    import litellm
+    from litellm.llms.chatgpt.authenticator import Authenticator
+    from litellm.llms.custom_httpx import llm_http_handler
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    from core import config, throttle
+    from core.chatgpt_stream import install
+
+    state = SimpleNamespace(clock=NOW, hosts=[], limits={}, requests=[],
+                            answers={})
+    score = '{"score":8,"reasoning":"fit","dealbreaker":null}'
+    monkeypatch.setenv("APPLIEDIN_FALLBACK_MODEL", _FALLBACK)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_MODEL", _FALLBACK)
+    monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_API_BASE",
+                       "https://opencode.example.invalid/openai/v1")
+    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-go-key")
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path))
+    config.get_settings.cache_clear()
+    monkeypatch.setattr(R, "_utc_now", lambda: state.clock)
+    monkeypatch.setattr(throttle, "time", SimpleNamespace(
+        time=lambda: state.clock.timestamp(),
+        monotonic=lambda: 100.0 + (state.clock - NOW).total_seconds(),
+        sleep=lambda _s: pytest.fail("unexpected throttle sleep")))
+    for name in ("_quota_until", "_resume_at", "_cooldown", "_last_limits",
+                 "_switched"):
+        monkeypatch.setattr(throttle, name, {})
+    monkeypatch.setattr(throttle, "_last_limit", 0.0)
+    install()
+    monkeypatch.setattr(litellm, "callbacks", [])
+    monkeypatch.setattr(litellm, "num_retries", 0)
+    throttle.install()
+    monkeypatch.setattr(Authenticator, "get_access_token", lambda _s: "synthetic-token")
+    monkeypatch.setattr(Authenticator, "get_account_id", lambda _s: "synthetic-account")
+    monkeypatch.setattr(Authenticator, "get_api_base",
+                        lambda _s: "https://chatgpt.example.invalid/codex")
+
+    def respond(request):
+        host = request.url.host.split(".")[0]
+        state.hosts.append(host)
+        state.requests.append(request)
+        if host in state.answers:
+            return state.answers[host]()
+        reset = state.limits.get(host)
+        if reset is not None and state.clock < reset:
+            return httpx.Response(429, json={"error": {
+                "type": "usage_limit_reached", "resets_at": reset.timestamp()}})
+        if host == "opencode":
+            return httpx.Response(200, json={
+                "id": "c_1", "object": "chat.completion", "model": "m",
+                "created": int(state.clock.timestamp()),
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": score}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1,
+                          "total_tokens": 2}})
+        item = {"id": "msg_1", "type": "message", "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": score, "annotations": []}]}
+        done = {"id": "resp_1", "object": "response", "model": "gpt-5.4",
+                "created_at": int(state.clock.timestamp()), "status": "completed",
+                "output": [item],
+                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+        events = [{"type": "response.output_text.delta", "item_id": "msg_1",
+                   "output_index": 0, "content_index": 0, "delta": score},
+                  {"type": "response.completed", "response": done}]
+        data = "".join(f"data: {json.dumps(event)}\r\n\r\n" for event in events)
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
+                              content=data.encode())
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client",
+                        lambda _self, *a, **kw: client)
+    handler = AsyncHTTPHandler()
+    monkeypatch.setattr(llm_http_handler, "get_async_httpx_client",
+                        lambda *a, **kw: handler)
+    monkeypatch.setattr(R, "_release", lambda *args: None)
+    try:
+        yield state
+    finally:
+        R._run(client.aclose())
+        config.get_settings.cache_clear()
+
+
+def _set_stage_models(monkeypatch, **values):
+    from core import config
+
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    config.get_settings.cache_clear()
+
+
+def _other_row(h):
+    h.stores.tracking.row = {**h.stores.tracking.row, "pk": "example-co#synthetic-2",
+                             "status": "found", "scorer_retry_at": None,
+                             "match_score": None}
+    h.pk = h.stores.tracking.row["pk"]
+
+
+@pytest.mark.parametrize("setting", [
+    "APPLIEDIN_ORCHESTRATOR_MODEL", "APPLIEDIN_SCORER_MODEL", "APPLIEDIN_ADK_MODEL"])
+def test_fallback_scores_the_row_that_hit_the_quota_and_returns(
+        harness, fallback_wire, monkeypatch, setting):
+    h, wire = harness, fallback_wire
+    _set_stage_models(monkeypatch, **{setting: _MAIN})
+    graph = G.review_agent if h.prep else G.root_agent
+    monkeypatch.setattr(graph.sub_agents[0], "model", G._model("scorer"))
+    wire.limits["chatgpt"] = NOW + timedelta(hours=2)
+
+    assert _run(h)["reason"] == "usage_limit_reached"
+    row = h.stores.tracking.row
+    assert row["status"] == "found"
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == NOW  # next sweep
+    assert R._reader_eligible(row)
+    _run(h)
+    assert wire.hosts == ["chatgpt", "opencode"] and h.next.observed == [8]
+
+    wire.clock = NOW + timedelta(hours=2, seconds=1)
+    _other_row(h)
+    _run(h)
+    assert wire.hosts[-1] == "chatgpt"
+
+
+@pytest.mark.parametrize("main_hours,fallback_hours", [(1, 3), (3, 1)])
+def test_fallback_and_main_quota_defer_until_the_earlier_reset(
+        harness, fallback_wire, monkeypatch, main_hours, fallback_hours):
+    h, wire = harness, fallback_wire
+    _set_stage_models(monkeypatch, APPLIEDIN_ORCHESTRATOR_MODEL=_MAIN)
+    graph = G.review_agent if h.prep else G.root_agent
+    monkeypatch.setattr(graph.sub_agents[0], "model", G._model("scorer"))
+    wire.limits["chatgpt"] = NOW + timedelta(hours=main_hours)
+    wire.limits["opencode"] = NOW + timedelta(hours=fallback_hours)
+    earlier = NOW + timedelta(hours=min(main_hours, fallback_hours))
+
+    _run(h)  # discovers the main limit
+    assert _run(h)["result"] == "deferred"  # the fallback discovers its own
+    row = h.stores.tracking.row
+    assert row["status"] == "found"
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == earlier
+    assert wire.hosts == ["chatgpt", "opencode"]
+    original = deepcopy(row)
+    _other_row(h)
+    refused = R.run_job(h.pk, h.stores, prepare_only=h.prep)
+    assert refused["result"] == "deferred"
+    assert datetime.fromisoformat(refused["limited_until"]) == earlier
+    h.stores.tracking.row, h.pk = original, original["pk"]
+
+    wire.clock = earlier
+    _run(h)
+    assert h.next.observed == [8]
+    assert wire.hosts[-1] == ("chatgpt" if main_hours < fallback_hours else "opencode")
+
+
+def test_fallback_retry_time_follows_the_critic_that_hit_the_quota(
+        harness, fallback_wire, monkeypatch):
+    from google.adk.agents import LlmAgent
+
+    from core import throttle
+
+    h = harness
+    # The scorer's own provider stays free; it is not the model that failed.
+    _set_stage_models(monkeypatch, APPLIEDIN_SCORER_MODEL="openai/gpt-5-mini",
+                      APPLIEDIN_CRITIC_MODEL=_MAIN)
+    graph = G.review_agent if h.prep else G.root_agent
+    critic = LlmAgent(name="critic", model=G._model("critic"), instruction="Synthetic.")
+    critic.parent_agent = graph
+    monkeypatch.setattr(graph, "sub_agents", [graph.sub_agents[0], critic])
+    for provider, hours in ((throttle.CHATGPT_PROVIDER, 3), (throttle.GO_PROVIDER, 1)):
+        throttle.note_quota({"error": {"type": "usage_limit_reached",
+                                       "resets_in": hours * 3600}}, provider=provider)
+    h.fake.scripted = [_response('{"score":8,"reasoning":"fit"}')]
+
+    assert _run(h)["result"] == "deferred"
+    row = h.stores.tracking.row
+    assert row["status"] == "found"
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == NOW + timedelta(hours=1)
+    assert not R._reader_eligible(row)
+
+
+@pytest.mark.parametrize("status", [429, 402])
+def test_fallback_scorer_after_a_commandcode_quota_response(
+        harness, fallback_wire, monkeypatch, status):
+    import httpx
+
+    from core import throttle
+
+    h, wire = harness, fallback_wire
+    reset = NOW + timedelta(hours=2)
+    _set_stage_models(
+        monkeypatch, APPLIEDIN_ORCHESTRATOR_MODEL=_FALLBACK,
+        APPLIEDIN_OPENCODE_GO_API_BASE="https://api.commandcode.ai/provider/v1",
+        APPLIEDIN_FALLBACK_MODEL=_MAIN)
+    graph = G.review_agent if h.prep else G.root_agent
+    monkeypatch.setattr(graph.sub_agents[0], "model", G._model("scorer"))
+    message = ("You've reached your weekly usage limit for your plan. Your limit "
+               f"resets at {reset.strftime('%Y-%m-%dT%H:%M:%SZ')}.")
+    wire.answers["api"] = lambda: httpx.Response(status, json={"error": {
+        "type": "rate_limit_error", "code": "RATE_LIMITED", "message": message}})
+
+    assert _run(h)["reason"] == "usage_limit_reached"
+    hold = throttle.quota_error(throttle.COMMANDCODE_PROVIDER)
+    assert hold.deadline == reset
+    assert throttle.quota_error(throttle.GO_PROVIDER) is None
+    row = h.stores.tracking.row
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == NOW
+    assert R._reader_eligible(row)
+
+    _run(h)
+    assert wire.hosts == ["api", "chatgpt"] and h.next.observed == [8]
+    first, second = wire.requests
+    assert first.headers["commandcode-session-id"]
+    assert second.headers["authorization"] == "Bearer synthetic-token"
+    assert "commandcode-session-id" not in second.headers
+    assert "x-opencode-session" not in second.headers
+    assert "synthetic-go-key" not in str(second.headers)

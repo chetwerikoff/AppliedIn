@@ -62,6 +62,7 @@ def configured_models(settings: Settings) -> list[str]:
     go_model = str(getattr(settings, "opencode_go_model", "") or "").strip()
     if go_model:
         names.append(go_model)
+    names.append(str(getattr(settings, "fallback_model", "") or ""))
     # A blanket override for the ADK agents. The per-stage settings still apply
     # everywhere else, so both have to be covered.
     adk = os.environ.get("APPLIEDIN_ADK_MODEL", "").strip()

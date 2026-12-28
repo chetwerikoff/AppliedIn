@@ -42,13 +42,18 @@ _GATE_AGENTS = {
 }
 
 
-def _model_provider(agent: str = "") -> str:
-    """Provider key for the configured model of one stage."""
+def _stage_model(agent: str = "") -> tuple:
+    """``(settings, configured model)`` for one stage."""
     try:
         settings = get_settings()
-        model = settings.agent_model(agent)
+        return settings, settings.agent_model(agent)
     except Exception:  # noqa: BLE001 — a missing setting must not hide a hold
-        settings, model = None, ""
+        return None, ""
+
+
+def _model_provider(agent: str = "") -> str:
+    """Provider key for the configured model of one stage."""
+    settings, model = _stage_model(agent)
     return throttle.provider_for(model=model, settings=settings)
 
 
@@ -57,7 +62,25 @@ def _gate_agent(row: dict) -> str:
 
 
 def _quota_for(agent: str = "") -> throttle.QuotaUnavailable | None:
-    return throttle.quota_error(_model_provider(agent))
+    """The hold that stops this stage; None while a fallback model is usable."""
+    settings, model = _stage_model(agent)
+    return throttle.blocking_quota(model, settings)
+
+
+def _quota_retry_at(quota: throttle.QuotaUnavailable, agent: str) -> datetime:
+    """When a row deferred by ``quota`` can be tried again."""
+    main_model = getattr(quota, "main_model", None)
+    try:
+        fallback = get_settings().fallback_model
+    except Exception:  # noqa: BLE001 — keep the provider's reset
+        fallback = ""
+    if fallback and isinstance(main_model, str):
+        # The model the failed call would have used, not always the scorer's.
+        blocked = throttle.blocking_quota(
+            main_model, provider=getattr(quota, "main_provider", None))
+        return blocked.deadline if blocked else _utc_now()
+    active = throttle.quota_error(quota.provider or _model_provider(agent))
+    return max(quota.deadline, active.deadline) if active else quota.deadline
 
 
 def _session_service():
@@ -3503,11 +3526,8 @@ async def _drive_async(runner: Runner, pk: str, message: Any, stores: Any, *,
                 return check
             quota = exc if isinstance(exc, throttle.QuotaUnavailable) else None
             fallback_agent = "scorer" if observed is not None else _gate_agent(row)
-            active = (throttle.quota_error(quota.provider
-                                           or _model_provider(fallback_agent))
-                      if quota is not None else None)
-            retry_at = (max(quota.deadline, active.deadline) if active else quota.deadline
-                        ) if quota is not None else _utc_now() + _SCORER_RETRY_DELAY
+            retry_at = (_quota_retry_at(quota, fallback_agent) if quota is not None
+                        else _utc_now() + _SCORER_RETRY_DELAY)
             # A critic may fail after the tool has saved a draft. Neither the
             # partially prepared PDF nor its score is current approval evidence.
             committed, _ = _reader_patch(pk, current, stores, {

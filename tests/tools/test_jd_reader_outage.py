@@ -1997,7 +1997,8 @@ def test_http_removal_only_closes_original_source_conditionally(
     assert not tracking.r.exists(f"lock:job:{pk}")
 
 
-@pytest.mark.parametrize("failure", ["source", "observation", "empty_workday"])
+@pytest.mark.parametrize("failure", ["source", "observation", "empty_workday",
+                                     "unfinished", "truncated"])
 def test_named_browser_read_exhausts_persisted_budget_at_three(monkeypatch, failure):
     from datetime import UTC, datetime, timedelta
     from core.models import JobRecord
@@ -2034,6 +2035,11 @@ def test_named_browser_read_exhausts_persisted_budget_at_three(monkeypatch, fail
                 exc = bsk.Unavailable("synthetic no-effect observation race")
                 exc.page_read_race = True
                 raise exc
+            if failure == "unfinished":
+                return {"url": target, "description": "", "text": "Loading"}
+            if failure == "truncated":
+                return {"url": target, "description": "", "text": GOOD,
+                        "truncated": True}
             return {"url": target, "description": "",
                     "text": "Remote work is no longer available. " + "Navigation. " * 50}
 
@@ -2205,3 +2211,68 @@ def test_single_reader_cannot_reset_a_newer_guarded_observation(monkeypatch, rac
     assert tracking.get(pk) == newer[0]
     assert run.run_job(pk, stores)["reason"] == "jd_read_not_eligible"
     assert calls == [url]
+
+
+_REAL_GET = jd._get  # taken before the autouse fixture stubs it
+
+
+def _workday_intake(monkeypatch, respond):
+    """apply-role over a fake HTTP transport; records requests and browser reads."""
+    import httpx
+    from fastapi import BackgroundTasks
+    import server
+
+    tracking = RedisTracking(fakeredis.FakeRedis(decode_responses=True))
+    tracking.rebuild_indexes()
+    monkeypatch.setattr(server, "make_stores",
+                        lambda *a, **kw: SimpleNamespace(tracking=tracking))
+    monkeypatch.setattr(server, "get_settings", lambda: SimpleNamespace())
+    app = server.create_app()
+    callback = next(route.endpoint for route in app.routes
+                    if getattr(route, "path", "") == "/actions/apply-role")
+    requests, browser = [], []
+
+    def handler(request):
+        requests.append(str(request.url))
+        return respond(request)
+
+    real = httpx.Client
+    monkeypatch.setattr(jd, "_get", _REAL_GET)
+    monkeypatch.setattr(jd.httpx, "Client", lambda **kw: real(
+        transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(jd, "_from_chrome", lambda *a, **kw: browser.append(a))
+    url = "https://example-co.wd1.myworkdayjobs.com/careers/job/Remote/Role_R42"
+    result = callback({"url": url}, BackgroundTasks())
+    assert not tracking.all()
+    return result, requests, browser
+
+
+def _workday_429(challenged: bool):
+    import httpx
+    headers = {"cf-mitigated": "challenge"} if challenged else {}
+    return httpx.Response(429, headers=headers)
+
+
+@pytest.mark.parametrize("surface", ["api", "html"])
+def test_workday_challenge_stops_intake_at_once(monkeypatch, surface):
+    import httpx
+
+    def respond(request):
+        if surface == "html" and "/wday/cxs/" in request.url.path:
+            return httpx.Response(404)
+        return _workday_429(True)
+
+    result, requests, browser = _workday_intake(monkeypatch, respond)
+    assert result == {"ok": False, "error": "posting_reader_unavailable",
+                      "retryable": True, "retry_after_seconds": 60}
+    assert len(requests) == (1 if surface == "api" else 2)
+    assert not browser
+
+
+def test_workday_429_without_challenge_keeps_fallbacks(monkeypatch):
+    result, requests, browser = _workday_intake(
+        monkeypatch, lambda request: _workday_429(False))
+    # Detail API, then the page with browser headers, then without, then browser.
+    assert len(requests) == 3
+    assert browser
+    assert result["ok"] is False

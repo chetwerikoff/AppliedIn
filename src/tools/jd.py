@@ -32,7 +32,11 @@ class BrowserPostingBatchReport(dict):
     """In-process BrowserSkill evidence, not a model-generated JSON report."""
 
 
+# The one list of failures local to a single page. Each has the three-attempt
+# limit; a shared outage (daemon, extension, configuration, quota) stays out.
 _NAMED_POSTING_READ_FAILURES = frozenset({
+    "BrowserSkill operation unavailable: posting text was truncated",
+    "BrowserSkill operation unavailable: posting did not finish loading",
     "BrowserSkill operation unavailable: posting source changed",
     "Browser posting source changed",
     "BrowserSkill posting observation changed; retry this posting",
@@ -104,6 +108,13 @@ _WORKABLE_NEXT_START = 0.0
 _WORKABLE_CLOCK = time.monotonic
 _WORKABLE_SLEEP = time.sleep
 _WORKABLE_WALL_CLOCK = time.time
+
+
+def _stop_on_challenge(response) -> None:
+    """A Workday bot check ends the intake: no further request, no browser."""
+    if (response.status_code == 429
+            and response.headers.get("cf-mitigated") == "challenge"):
+        raise PostingReadUnavailable("Workday answered with a challenge check")
 
 
 def _api_url(url: str):
@@ -548,6 +559,8 @@ def _from_new_ats(url: str, *, manual_intake: bool = False) -> dict | None:
         try:
             with httpx.Client(timeout=8, follow_redirects=False) as client:
                 response = client.get(endpoint)
+            if manual_intake and vendor == "workday":
+                _stop_on_challenge(response)
             if response.status_code != 200:
                 return None
             payload = response.json() if vendor != "personio" else response.text
@@ -1940,6 +1953,9 @@ def _get(url: str, headers: dict, *,
     except httpx.HTTPError as exc:
         log.error("JD fetch failed for %s: %s", url, exc)
         return None
+    # Only the Workday intake read tracks redirect hosts.
+    if redirect_hosts is not None:
+        _stop_on_challenge(r)
     if not 200 <= r.status_code < 300:
         log.warning("JD fetch refused for %s: HTTP %s", url, r.status_code)
         return None

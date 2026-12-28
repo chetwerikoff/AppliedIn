@@ -2545,7 +2545,11 @@ def create_app() -> FastAPI:
             # the same original URL explicitly through this route.
             return {"ok": False, "error": "posting_reader_unavailable",
                     "retryable": True, "retry_after_seconds": 60}
-        page_company, title = _manual_intake_identity(read_url, meta)
+        try:
+            page_company, title = _manual_intake_identity(read_url, meta)
+        except jd.PostingReadUnavailable:
+            return {"ok": False, "error": "posting_reader_unavailable",
+                    "retryable": True, "retry_after_seconds": 60}
         if not page_company or not title:
             return {"ok": False, "error": "posting_identity_unresolved"}
         if parsed_identity["ats"] == "greenhouse":

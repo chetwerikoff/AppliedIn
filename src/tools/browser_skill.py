@@ -848,16 +848,6 @@ async def decision(task: str, page: dict, history: list, *, model: str = "") -> 
     flags.note_llm_error("browser", problem)
     raise Unavailable(problem) from None
 
-# Failures produced *after* a posting navigation with no usable page text.
-# These fixed adapter messages name one read, never a shared CLI outage.
-_MEMBER_READ_FAILURES = frozenset({
-    "BrowserSkill operation unavailable: posting text was truncated",
-    "BrowserSkill operation unavailable: Workday JD container is empty",
-    "BrowserSkill operation unavailable: posting did not finish loading",
-    "BrowserSkill operation unavailable: posting source changed",
-})
-
-
 async def _read(session: Session, url: str) -> dict:
     page = await session.navigate(url)
     # PAGE obtains this from location.href, not from the requested route or
@@ -916,15 +906,14 @@ async def run_task(task: str, *, report_key: str, model: str = "", timeout_s: in
                             results.append(await _read(session, url))
                         except Unavailable as exc:
                             if (not exc.page_read_race
-                                    and str(exc) not in _MEMBER_READ_FAILURES):
+                                    and not named_posting_read_failure(str(exc))):
                                 raise
                             # An exact no-effect read race or a known empty page
                             # is local to this URL. Keep earlier members and
                             # continue safely with independent posting URLs.
                             reason = ("BrowserSkill posting observation changed; retry this posting"
                                       if exc.page_read_race else str(exc))
-                            if named_posting_read_failure(reason):
-                                failures[url] = reason
+                            failures[url] = reason
                             log.info("BrowserSkill posting member unreadable; deferred")
                     return partial_report(), ""
                 if report_key == "description":

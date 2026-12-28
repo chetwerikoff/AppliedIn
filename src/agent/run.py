@@ -76,7 +76,8 @@ def _quota_retry_at(quota: throttle.QuotaUnavailable, agent: str) -> datetime:
         fallback = ""
     if fallback and isinstance(main_model, str):
         # The model the failed call would have used, not always the scorer's.
-        blocked = throttle.blocking_quota(main_model)
+        blocked = throttle.blocking_quota(
+            main_model, provider=getattr(quota, "main_provider", None))
         return blocked.deadline if blocked else _utc_now()
     active = throttle.quota_error(quota.provider or _model_provider(agent))
     return max(quota.deadline, active.deadline) if active else quota.deadline

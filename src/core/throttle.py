@@ -235,8 +235,13 @@ _switched: dict[str, str] = {}
 _same_provider_reported: set[str] = set()
 
 
-def _fallback_route(model: str, settings=None) -> tuple[str, str] | None:
-    """``(fallback model, its provider)`` when one can ever replace ``model``."""
+def _fallback_route(model: str, settings=None,
+                    provider: str | None = None) -> tuple[str, str] | None:
+    """``(fallback model, its provider)`` when one can ever replace ``model``.
+
+    ``provider`` is the main request's resolved provider, for a call whose
+    explicit endpoint says more than its model name.
+    """
     if settings is None:
         try:
             from .config import get_settings
@@ -245,7 +250,7 @@ def _fallback_route(model: str, settings=None) -> tuple[str, str] | None:
         except Exception:  # noqa: BLE001 — routing must not depend on config
             return None
     fallback = str(getattr(settings, "fallback_model", "") or "").strip()
-    main = provider_for(model=model, settings=settings)
+    main = provider or provider_for(model=model, settings=settings)
     if not fallback or main not in _QUOTA_PROVIDERS:
         return None
     other = provider_for(model=fallback, settings=settings)
@@ -260,15 +265,17 @@ def _fallback_route(model: str, settings=None) -> tuple[str, str] | None:
     return fallback, other
 
 
-def blocking_quota(model: str, settings=None) -> QuotaUnavailable | None:
+def blocking_quota(model: str, settings=None,
+                   provider: str | None = None) -> QuotaUnavailable | None:
     """The hold that stops work for ``model``; None while it or its fallback is usable.
 
     With both providers held this is the one that resets first.
     """
-    quota = quota_error(provider_for(model=model, settings=settings))
+    provider = provider or provider_for(model=model, settings=settings)
+    quota = quota_error(provider)
     if quota is None:
         return None
-    route = _fallback_route(model, settings)
+    route = _fallback_route(model, settings, provider)
     if route is None:
         return quota
     other = quota_error(route[1])
@@ -277,19 +284,21 @@ def blocking_quota(model: str, settings=None) -> QuotaUnavailable | None:
     return min(quota, other, key=lambda hold: hold.deadline)
 
 
-def fallback_for(model: str, settings=None) -> str | None:
+def fallback_for(model: str, settings=None,
+                 provider: str | None = None) -> str | None:
     """The fallback to use right now in place of a held ``model``, else None."""
-    if quota_error(provider_for(model=model, settings=settings)) is None:
+    provider = provider or provider_for(model=model, settings=settings)
+    if quota_error(provider) is None:
         return None
-    route = _fallback_route(model, settings)
+    route = _fallback_route(model, settings, provider)
     if route is None or quota_error(route[1]) is not None:
         return None
     return route[0]
 
 
-def route_model(model: str) -> str:
+def route_model(model: str, provider: str | None = None) -> str:
     """The model one outer completion call uses; logs each switch and return."""
-    target = fallback_for(model)
+    target = fallback_for(model, provider=provider)
     if target is not None:
         with _lock:
             first = model not in _switched
@@ -299,7 +308,7 @@ def route_model(model: str) -> str:
         return target
     # With both providers held the call defers on the main model. That is not
     # a return: the main hold has to be over.
-    if model in _switched and quota_error(provider_for(model=model)) is None:
+    if model in _switched and quota_error(provider or provider_for(model=model)) is None:
         with _lock:
             previous = _switched.pop(model, None)
         if previous:

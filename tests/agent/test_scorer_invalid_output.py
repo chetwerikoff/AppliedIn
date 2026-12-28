@@ -1257,7 +1257,8 @@ def fallback_wire(harness, monkeypatch, tmp_path):
     from core import config, throttle
     from core.chatgpt_stream import install
 
-    state = SimpleNamespace(clock=NOW, hosts=[], limits={})
+    state = SimpleNamespace(clock=NOW, hosts=[], limits={}, requests=[],
+                            answers={})
     score = '{"score":8,"reasoning":"fit","dealbreaker":null}'
     monkeypatch.setenv("APPLIEDIN_FALLBACK_MODEL", _FALLBACK)
     monkeypatch.setenv("APPLIEDIN_OPENCODE_GO_MODEL", _FALLBACK)
@@ -1287,6 +1288,9 @@ def fallback_wire(harness, monkeypatch, tmp_path):
     def respond(request):
         host = request.url.host.split(".")[0]
         state.hosts.append(host)
+        state.requests.append(request)
+        if host in state.answers:
+            return state.answers[host]()
         reset = state.limits.get(host)
         if reset is not None and state.clock < reset:
             return httpx.Response(429, json={"error": {
@@ -1420,3 +1424,41 @@ def test_fallback_retry_time_follows_the_critic_that_hit_the_quota(
     assert row["status"] == "found"
     assert datetime.fromisoformat(row["scorer_retry_at"]) == NOW + timedelta(hours=1)
     assert not R._reader_eligible(row)
+
+
+@pytest.mark.parametrize("status", [429, 402])
+def test_fallback_scorer_after_a_commandcode_quota_response(
+        harness, fallback_wire, monkeypatch, status):
+    import httpx
+
+    from core import throttle
+
+    h, wire = harness, fallback_wire
+    reset = NOW + timedelta(hours=2)
+    _set_stage_models(
+        monkeypatch, APPLIEDIN_ORCHESTRATOR_MODEL=_FALLBACK,
+        APPLIEDIN_OPENCODE_GO_API_BASE="https://api.commandcode.ai/provider/v1",
+        APPLIEDIN_FALLBACK_MODEL=_MAIN)
+    graph = G.review_agent if h.prep else G.root_agent
+    monkeypatch.setattr(graph.sub_agents[0], "model", G._model("scorer"))
+    message = ("You've reached your weekly usage limit for your plan. Your limit "
+               f"resets at {reset.strftime('%Y-%m-%dT%H:%M:%SZ')}.")
+    wire.answers["api"] = lambda: httpx.Response(status, json={"error": {
+        "type": "rate_limit_error", "code": "RATE_LIMITED", "message": message}})
+
+    assert _run(h)["reason"] == "usage_limit_reached"
+    hold = throttle.quota_error(throttle.COMMANDCODE_PROVIDER)
+    assert hold.deadline == reset
+    assert throttle.quota_error(throttle.GO_PROVIDER) is None
+    row = h.stores.tracking.row
+    assert datetime.fromisoformat(row["scorer_retry_at"]) == NOW
+    assert R._reader_eligible(row)
+
+    _run(h)
+    assert wire.hosts == ["api", "chatgpt"] and h.next.observed == [8]
+    first, second = wire.requests
+    assert first.headers["commandcode-session-id"]
+    assert second.headers["authorization"] == "Bearer synthetic-token"
+    assert "commandcode-session-id" not in second.headers
+    assert "x-opencode-session" not in second.headers
+    assert "synthetic-go-key" not in str(second.headers)

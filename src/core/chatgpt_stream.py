@@ -294,8 +294,9 @@ def _configure_go_request(args: tuple, kwargs: dict) -> dict:
 
 
 # Caller settings that belong to the main model's provider.
-_PROVIDER_KWARGS = ("api_key", "api_base", "base_url", "extra_headers",
-                    "custom_llm_provider", "reasoning_effort")
+_PROVIDER_KWARGS = ("api_key", "api_base", "base_url", "api_version",
+                    "organization", "headers", "extra_headers", "extra_body",
+                    "client", "custom_llm_provider", "reasoning_effort")
 
 
 def _apply_fallback(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
@@ -303,7 +304,7 @@ def _apply_fallback(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
     model = _model_string(args, kwargs)
     if not isinstance(model, str):
         return args, kwargs
-    target = throttle.route_model(model)
+    target = throttle.route_model(model, _request_provider(args, kwargs))
     if target == model:
         return args, kwargs
     updated = {key: value for key, value in kwargs.items()
@@ -660,6 +661,7 @@ def _wrap_completion(original: Any) -> Any:
             observe_token = None
             provider_token = None
             main_model = _model_string(args, kwargs)
+            main_provider = _request_provider(args, kwargs)
             call_args = args
             try:
                 if not nested:
@@ -691,10 +693,12 @@ def _wrap_completion(original: Any) -> Any:
                 if nested:
                     raise
                 exc.outcome.main_model = main_model
+                exc.outcome.main_provider = main_provider
                 raise exc.outcome from None
             except throttle.QuotaUnavailable as exc:
                 if not nested:
                     exc.main_model = main_model
+                    exc.main_provider = main_provider
                 raise
             except Exception as exc:
                 _sanitize_auth_failure(exc, call_args, kwargs)
@@ -719,6 +723,7 @@ def _wrap_acompletion(original: Any) -> Any:
             observe_token = None
             provider_token = None
             main_model = _model_string(args, kwargs)
+            main_provider = _request_provider(args, kwargs)
             call_args = args
             try:
                 if not nested:
@@ -750,10 +755,12 @@ def _wrap_acompletion(original: Any) -> Any:
                 if nested:
                     raise
                 exc.outcome.main_model = main_model
+                exc.outcome.main_provider = main_provider
                 raise exc.outcome from None
             except throttle.QuotaUnavailable as exc:
                 if not nested:
                     exc.main_model = main_model
+                    exc.main_provider = main_provider
                 raise
             except Exception as exc:
                 _sanitize_auth_failure(exc, call_args, kwargs)

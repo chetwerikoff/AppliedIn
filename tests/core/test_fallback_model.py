@@ -201,6 +201,39 @@ def test_fallback_to_go_carries_only_go_settings(monkeypatch, wire):
     assert "synthetic-token" not in str(request.headers)
 
 
+@pytest.mark.parametrize("argument", ["headers", "client"])
+def test_fallback_drops_caller_headers_and_clients(monkeypatch, wire, argument):
+    from openai import OpenAI
+
+    _set(monkeypatch, fallback_model=_OTHER)
+    throttle.note_quota({"error": {"type": "usage_limit_reached", "resets_in": 60}},
+                        provider=throttle.GO_PROVIDER)
+    value = ({"x-opencode-session": "main-session"} if argument == "headers"
+             else OpenAI(api_key=_GO_KEY, base_url=_GO_BASE,
+                         http_client=litellm.client_session))
+    litellm.completion(model=_GO_MODEL, messages=_MESSAGES, **{argument: value})
+    assert [r.url.host for r in wire.requests] == ["api.openai.com"]
+    assert wire.requests[0].headers["authorization"] == f"Bearer {_OTHER_KEY}"
+    assert not any(name in wire.requests[0].headers for name in _GO_HEADERS)
+
+
+@pytest.mark.parametrize("base,limit", [
+    (_GO_BASE, _go_limit), (_CC_BASE, _cc_limit(402))])
+def test_fallback_for_an_explicit_endpoint_with_an_unconfigured_model(
+        monkeypatch, wire, base, limit):
+    _set(monkeypatch, opencode_go_api_base=base, fallback_model=_OTHER)
+    wire.answers[httpx.URL(base).host] = limit
+    call = dict(model="openai/synthetic-other-alias", messages=_MESSAGES, api_base=base)
+    with pytest.raises(throttle.QuotaUnavailable) as caught:
+        litellm.completion(**call)
+    assert throttle.blocking_quota(
+        caught.value.main_model, provider=caught.value.main_provider) is None
+
+    litellm.completion(**call)
+    assert wire.requests[-1].url.host == "api.openai.com"
+    _assert_not_go(wire.requests[-1], _OTHER_KEY)
+
+
 async def test_fallback_applies_to_async_calls(monkeypatch, wire):
     _set(monkeypatch, fallback_model=_OTHER)
     throttle.note_quota({"error": {"type": "usage_limit_reached", "resets_in": 60}},

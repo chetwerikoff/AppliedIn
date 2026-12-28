@@ -26,7 +26,8 @@ def classify(text: str) -> str:
         model = settings.agent_model("relevance")
         if not model or missing_access(settings):
             return "unclassified"
-        if throttle.holding(throttle.provider_for(model=model, settings=settings)):
+        target = throttle.fallback_for(model, settings) or model
+        if throttle.holding(throttle.provider_for(model=target, settings=settings)):
             return "unclassified"
         # Recheck at the wrapper and actual request boundary if another lane
         # observes a hold after this query.

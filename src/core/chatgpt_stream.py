@@ -21,7 +21,6 @@ from contextvars import ContextVar
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import throttle
 
@@ -217,14 +216,6 @@ def _normalize_base(value: Any) -> str:
     return str(value or "").strip().rstrip("/")
 
 
-def _is_commandcode_host(base: Any) -> bool:
-    try:
-        host = urlsplit(str(base or "").strip()).hostname
-    except ValueError:
-        return False
-    return (host or "").lower() == "api.commandcode.ai"
-
-
 def _go_config() -> tuple[str, str, str]:
     try:
         from .config import get_settings
@@ -260,7 +251,7 @@ def _request_provider(args: tuple, kwargs: dict) -> str:
 
 
 def _is_go_endpoint_request(args: tuple, kwargs: dict) -> bool:
-    return _request_provider(args, kwargs) == throttle.GO_PROVIDER
+    return _request_provider(args, kwargs) in throttle.ENDPOINT_PROVIDERS
 
 
 def _configure_go_request(args: tuple, kwargs: dict) -> dict:
@@ -279,7 +270,7 @@ def _configure_go_request(args: tuple, kwargs: dict) -> dict:
     if not base or _normalize_base(base) != _normalize_base(go_base):
         return updated
     headers = dict(updated.get("extra_headers") or {})
-    commandcode = _is_commandcode_host(base)
+    commandcode = throttle.is_commandcode_base(base)
     dropped = ("user-agent", "x-opencode-session")
     if commandcode:
         dropped += ("commandcode-session-id",)
@@ -300,6 +291,28 @@ def _configure_go_request(args: tuple, kwargs: dict) -> dict:
         if key:
             updated = {**updated, "api_key": key}
     return updated
+
+
+# Caller settings that belong to the main model's provider.
+_PROVIDER_KWARGS = ("api_key", "api_base", "base_url", "extra_headers",
+                    "custom_llm_provider", "reasoning_effort")
+
+
+def _apply_fallback(args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+    """Swap in the fallback model while the main model's provider is held."""
+    model = _model_string(args, kwargs)
+    if not isinstance(model, str):
+        return args, kwargs
+    target = throttle.route_model(model)
+    if target == model:
+        return args, kwargs
+    updated = {key: value for key, value in kwargs.items()
+               if key not in _PROVIDER_KWARGS}
+    if "model" in updated:
+        updated["model"] = target
+    else:
+        args = (target, *args[1:])
+    return args, updated
 
 
 def _sanitize_auth_failure(exc: Exception, args: tuple, kwargs: dict) -> None:
@@ -531,6 +544,11 @@ def _explicit_stream(result, args, kwargs, nested):
     return result
 
 
+def _may_carry_quota(response, provider) -> bool:
+    return response.status_code == 429 or (
+        provider == throttle.COMMANDCODE_PROVIDER and response.status_code >= 400)
+
+
 def _response_quota(response):
     if not (_IN_COMPLETION.get() and _OBSERVE_QUOTA.get()):
         return
@@ -538,14 +556,14 @@ def _response_quota(response):
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
         _observe_stream(response, asynchronous=False, provider=provider)
         return
-    if response.status_code != 429:
+    if not _may_carry_quota(response, provider):
         return
     try:
         response.read()
         outcome = _observe_response_quota(response, response.json(), provider)
     except (ValueError, RuntimeError):
         outcome = None
-    if outcome is None and throttle.fail_fast():
+    if outcome is None and response.status_code == 429 and throttle.fail_fast():
         # Mail can retry on a later poll. Publish the ordinary shared hold
         # but unwind before the adapter's Retry-After sleep or SDK retry.
         throttle.note_rate_limit(provider)
@@ -562,14 +580,14 @@ async def _async_response_quota(response):
     if response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
         _observe_stream(response, asynchronous=True, provider=provider)
         return
-    if response.status_code != 429:
+    if not _may_carry_quota(response, provider):
         return
     try:
         await response.aread()
         outcome = _observe_response_quota(response, response.json(), provider)
     except (ValueError, RuntimeError):
         outcome = None
-    if outcome is None and throttle.fail_fast():
+    if outcome is None and response.status_code == 429 and throttle.fail_fast():
         # Mail can retry on a later poll. Publish the ordinary shared hold
         # but unwind before the adapter's Retry-After sleep or SDK retry.
         throttle.note_rate_limit(provider)
@@ -641,12 +659,16 @@ def _wrap_completion(original: Any) -> Any:
             token = _IN_COMPLETION.set(True)
             observe_token = None
             provider_token = None
+            main_model = _model_string(args, kwargs)
+            call_args = args
             try:
-                kwargs = _configure_go_request(args, kwargs)
-                provider = _request_provider(args, kwargs)
+                if not nested:
+                    call_args, kwargs = _apply_fallback(args, kwargs)
+                kwargs = _configure_go_request(call_args, kwargs)
+                provider = _request_provider(call_args, kwargs)
                 provider_token = _REQUEST_PROVIDER.set(provider)
-                observed = (_chatgpt_model(args, kwargs) is not None
-                            or _is_go_endpoint_request(args, kwargs))
+                observed = (_chatgpt_model(call_args, kwargs) is not None
+                            or _is_go_endpoint_request(call_args, kwargs))
                 observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
@@ -655,21 +677,27 @@ def _wrap_completion(original: Any) -> Any:
                         kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
                     else:
                         throttle.wait(provider)
-                    _prepare_attempt_hooks(args, kwargs, asynchronous=False)
+                    _prepare_attempt_hooks(call_args, kwargs, asynchronous=False)
                     if throttle.fail_fast():
                         throttle.admit_now(provider)
-                if not _chatgpt_nonstream(args, kwargs):
-                    return _explicit_stream(original(*args, **kwargs), args, kwargs, nested)
+                if not _chatgpt_nonstream(call_args, kwargs):
+                    return _explicit_stream(original(*call_args, **kwargs),
+                                            call_args, kwargs, nested)
                 forwarded = dict(kwargs)
                 forwarded["stream"] = True
-                stream = original(*args, **forwarded)
-                return _assemble(_collect_sync(stream), _messages(args, kwargs))
+                stream = original(*call_args, **forwarded)
+                return _assemble(_collect_sync(stream), _messages(call_args, kwargs))
             except _QuotaStop as exc:
                 if nested:
                     raise
+                exc.outcome.main_model = main_model
                 raise exc.outcome from None
+            except throttle.QuotaUnavailable as exc:
+                if not nested:
+                    exc.main_model = main_model
+                raise
             except Exception as exc:
-                _sanitize_auth_failure(exc, args, kwargs)
+                _sanitize_auth_failure(exc, call_args, kwargs)
                 raise
             finally:
                 if provider_token is not None:
@@ -690,12 +718,16 @@ def _wrap_acompletion(original: Any) -> Any:
             token = _IN_COMPLETION.set(True)
             observe_token = None
             provider_token = None
+            main_model = _model_string(args, kwargs)
+            call_args = args
             try:
-                kwargs = _configure_go_request(args, kwargs)
-                provider = _request_provider(args, kwargs)
+                if not nested:
+                    call_args, kwargs = _apply_fallback(args, kwargs)
+                kwargs = _configure_go_request(call_args, kwargs)
+                provider = _request_provider(call_args, kwargs)
                 provider_token = _REQUEST_PROVIDER.set(provider)
-                observed = (_chatgpt_model(args, kwargs) is not None
-                            or _is_go_endpoint_request(args, kwargs))
+                observed = (_chatgpt_model(call_args, kwargs) is not None
+                            or _is_go_endpoint_request(call_args, kwargs))
                 observe_token = _OBSERVE_QUOTA.set(observed)
                 if not nested:
                     if throttle.fail_fast():
@@ -704,21 +736,27 @@ def _wrap_acompletion(original: Any) -> Any:
                         kwargs = {**kwargs, "num_retries": 0, "max_retries": 0}
                     else:
                         await throttle.wait_async(provider)
-                    _prepare_attempt_hooks(args, kwargs, asynchronous=True)
+                    _prepare_attempt_hooks(call_args, kwargs, asynchronous=True)
                     if throttle.fail_fast():
                         throttle.admit_now(provider)
-                if not _chatgpt_nonstream(args, kwargs):
-                    return _explicit_stream(await original(*args, **kwargs), args, kwargs, nested)
+                if not _chatgpt_nonstream(call_args, kwargs):
+                    return _explicit_stream(await original(*call_args, **kwargs),
+                                            call_args, kwargs, nested)
                 forwarded = dict(kwargs)
                 forwarded["stream"] = True
-                stream = await original(*args, **forwarded)
-                return _assemble(await _collect_async(stream), _messages(args, kwargs))
+                stream = await original(*call_args, **forwarded)
+                return _assemble(await _collect_async(stream), _messages(call_args, kwargs))
             except _QuotaStop as exc:
                 if nested:
                     raise
+                exc.outcome.main_model = main_model
                 raise exc.outcome from None
+            except throttle.QuotaUnavailable as exc:
+                if not nested:
+                    exc.main_model = main_model
+                raise
             except Exception as exc:
-                _sanitize_auth_failure(exc, args, kwargs)
+                _sanitize_auth_failure(exc, call_args, kwargs)
                 raise
             finally:
                 if provider_token is not None:

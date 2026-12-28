@@ -22,6 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from urllib.parse import urlsplit
 
 from .logging import get_logger
 
@@ -41,6 +42,11 @@ _lock = threading.Lock()
 _WILDCARD = "*"
 CHATGPT_PROVIDER = "chatgpt"
 GO_PROVIDER = "opencode-go"
+COMMANDCODE_PROVIDER = "commandcode"
+# The one configured gateway endpoint owns one of these keys, by its host.
+ENDPOINT_PROVIDERS = (GO_PROVIDER, COMMANDCODE_PROVIDER)
+# Only these providers' responses create quota holds.
+_QUOTA_PROVIDERS = (CHATGPT_PROVIDER, *ENDPOINT_PROVIDERS)
 
 # Per-provider state keyed by the route returned from ``provider_for``. The
 # no-provider legacy path uses ``_WILDCARD`` and blocks every route, which keeps
@@ -125,12 +131,21 @@ def _normalize_base(value: object) -> str:
     return str(value or "").strip().rstrip("/")
 
 
+def is_commandcode_base(base: object) -> bool:
+    try:
+        host = urlsplit(str(base or "").strip()).hostname
+    except ValueError:
+        return False
+    return (host or "").lower() == "api.commandcode.ai"
+
+
 def provider_for(model: object = None, api_base: object = None,
                  settings=None) -> str:
     """One canonical provider key for a resolved model route / endpoint.
 
     ChatGPT's route owns its own key; the configured OpenCode Go endpoint (or
-    its configured/``opencode-go/`` model route) owns the Go key; every other
+    its configured/``opencode-go/`` model route) owns the Go key, or the
+    Command Code key when the configured host is Command Code's; every other
     provider uses its route prefix (bare model names are OpenAI, matching
     LiteLLM).
     """
@@ -140,15 +155,16 @@ def provider_for(model: object = None, api_base: object = None,
     go_model, go_base = _provider_config(settings)
     base = _normalize_base(api_base)
     expected_go_base = _normalize_base(go_base)
+    endpoint = COMMANDCODE_PROVIDER if is_commandcode_base(go_base) else GO_PROVIDER
     # LiteLLM's logging callbacks record the complete endpoint URL (for
     # example ".../v1/chat/completions") as litellm_params.api_base, while
     # caller-facing routing passes the configured base.
     if base and expected_go_base and (
             base == expected_go_base
             or base.startswith(expected_go_base + "/")):
-        return GO_PROVIDER
+        return endpoint
     if (not base and go_base and _go_model_name(name, go_model)):
-        return GO_PROVIDER
+        return endpoint
     if name:
         prefix, sep, _rest = name.partition("/")
         if sep and prefix.strip():
@@ -211,6 +227,84 @@ def quota_error(provider: str | None = None) -> QuotaUnavailable | None:
     with _lock:
         _normalize_state_locked()
         return _active_quota_locked(provider, time.time())
+
+
+# Fallback model (APPLIEDIN_FALLBACK_MODEL). Which main models are currently
+# switched is process memory, kept only to log each switch and return once.
+_switched: dict[str, str] = {}
+_same_provider_reported: set[str] = set()
+
+
+def _fallback_route(model: str, settings=None) -> tuple[str, str] | None:
+    """``(fallback model, its provider)`` when one can ever replace ``model``."""
+    if settings is None:
+        try:
+            from .config import get_settings
+
+            settings = get_settings()
+        except Exception:  # noqa: BLE001 — routing must not depend on config
+            return None
+    fallback = str(getattr(settings, "fallback_model", "") or "").strip()
+    main = provider_for(model=model, settings=settings)
+    if not fallback or main not in _QUOTA_PROVIDERS:
+        return None
+    other = provider_for(model=fallback, settings=settings)
+    if other == main:
+        with _lock:
+            first = model not in _same_provider_reported
+            _same_provider_reported.add(model)
+        if first:
+            log.warning("fallback model %s is on the same provider as %s; not used",
+                        fallback, model)
+        return None
+    return fallback, other
+
+
+def blocking_quota(model: str, settings=None) -> QuotaUnavailable | None:
+    """The hold that stops work for ``model``; None while it or its fallback is usable.
+
+    With both providers held this is the one that resets first.
+    """
+    quota = quota_error(provider_for(model=model, settings=settings))
+    if quota is None:
+        return None
+    route = _fallback_route(model, settings)
+    if route is None:
+        return quota
+    other = quota_error(route[1])
+    if other is None:
+        return None
+    return min(quota, other, key=lambda hold: hold.deadline)
+
+
+def fallback_for(model: str, settings=None) -> str | None:
+    """The fallback to use right now in place of a held ``model``, else None."""
+    if quota_error(provider_for(model=model, settings=settings)) is None:
+        return None
+    route = _fallback_route(model, settings)
+    if route is None or quota_error(route[1]) is not None:
+        return None
+    return route[0]
+
+
+def route_model(model: str) -> str:
+    """The model one outer completion call uses; logs each switch and return."""
+    target = fallback_for(model)
+    if target is not None:
+        with _lock:
+            first = model not in _switched
+            _switched[model] = target
+        if first:
+            log.warning("model quota held: switching %s -> %s", model, target)
+        return target
+    # With both providers held the call defers on the main model. That is not
+    # a return: the main hold has to be over.
+    if model in _switched and quota_error(provider_for(model=model)) is None:
+        with _lock:
+            previous = _switched.pop(model, None)
+        if previous:
+            log.warning("model quota over: returning %s -> %s", previous, model)
+    return model
 
 
 def _positive_number(value):
@@ -318,6 +412,27 @@ def _go_deadline(error: dict, headers, now: float) -> float | None:
     return _go_message_deadline(error, now)
 
 
+_COMMANDCODE_RESET = re.compile(
+    r"\bresets\s+at\s+(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d))",
+    re.I)
+
+
+def _commandcode_deadline(error: dict) -> float | None:
+    """The stated reset of a Command Code usage limit; short limits have none."""
+    message = error.get("message")
+    if (error.get("type") != "rate_limit_error" or error.get("code") != "RATE_LIMITED"
+            or not isinstance(message, str) or "usage limit" not in message.lower()):
+        return None
+    found = _COMMANDCODE_RESET.search(message)
+    if not found:
+        return None
+    try:
+        return datetime.fromisoformat(
+            found.group(1).upper().replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError):
+        return None
+
+
 def is_go_quota(payload) -> bool:
     """Recognize the OpenCode Go structured usage-limit error type."""
     if not isinstance(payload, dict):
@@ -358,13 +473,17 @@ def note_quota(payload, headers=None, provider: str | None = None) -> QuotaUnava
     if not isinstance(error, dict):
         return None
     kind = error.get("type")
-    if kind not in (_QUOTA_KIND, _GO_QUOTA_ERROR):
-        return None
     key = _key(provider)
+    stated = (_commandcode_deadline(error)
+              if key == COMMANDCODE_PROVIDER else None)
+    if stated is None and kind not in (_QUOTA_KIND, _GO_QUOTA_ERROR):
+        return None
     with _lock:
         _normalize_state_locked()
         now = time.time()
-        if kind == _GO_QUOTA_ERROR:
+        if stated is not None:
+            deadline = stated
+        elif kind == _GO_QUOTA_ERROR:
             deadline = _go_deadline(error, headers, now)
         elif "resets_at" in error:
             deadline = _positive_number(error["resets_at"])
@@ -456,7 +575,7 @@ def _configured_providers() -> set[str]:
             except Exception:  # noqa: BLE001
                 continue
     for attr in ("litellm_model", "orchestrator_model", "browser_model",
-                 "opencode_go_model"):
+                 "opencode_go_model", "fallback_model"):
         try:
             value = getattr(settings, attr, "")
         except Exception:  # noqa: BLE001

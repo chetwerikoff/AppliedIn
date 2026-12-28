@@ -232,6 +232,9 @@ class Settings(BaseSettings):
     # The "writer": drafts free-text application answers (why this role, essays)
     # from the résumé + GitHub + JD. Its own knob so you can spend on writing.
     writer_model: str = ""
+    # Used in place of a stage's model while that model's provider has a quota
+    # hold. Empty => wait for the reset. Env: APPLIEDIN_FALLBACK_MODEL.
+    fallback_model: str = ""
 
     def agent_model(self, agent: str) -> str:
         """The LiteLLM model string for one orchestration agent: its own override,

@@ -476,6 +476,7 @@ The most useful environment variables are:
 | `APPLIEDIN_TAILOR_MODEL` | orchestrator model | optional tailor override |
 | `APPLIEDIN_CRITIC_MODEL` | orchestrator model | optional critic override |
 | `APPLIEDIN_WRITER_MODEL` | orchestrator model | optional free-text writer override |
+| `APPLIEDIN_FALLBACK_MODEL` | empty | model used while the main model's provider has a usage-limit hold; it must be on another provider (for OpenCode Go, the `APPLIEDIN_OPENCODE_GO_MODEL` value) |
 | `APPLIEDIN_REDIS_URL` | `redis://localhost:6379/0` | local tracking and queues |
 | `APPLIEDIN_WEB_PORT` | `8787` | dashboard port |
 | `APPLIEDIN_DISCOVER_INTERVAL_SEC` | `21600` | discovery interval in seconds |

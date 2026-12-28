@@ -2247,20 +2247,21 @@ def _workday_intake(monkeypatch, respond):
     return result, requests, browser
 
 
-def _workday_429(challenged: bool):
+def _workday_refusal(challenged: bool, status: int = 429):
     import httpx
     headers = {"cf-mitigated": "challenge"} if challenged else {}
-    return httpx.Response(429, headers=headers)
+    return httpx.Response(status, headers=headers)
 
 
+@pytest.mark.parametrize("status", [429, 403])
 @pytest.mark.parametrize("surface", ["api", "html"])
-def test_workday_challenge_stops_intake_at_once(monkeypatch, surface):
+def test_workday_challenge_stops_intake_at_once(monkeypatch, surface, status):
     import httpx
 
     def respond(request):
         if surface == "html" and "/wday/cxs/" in request.url.path:
             return httpx.Response(404)
-        return _workday_429(True)
+        return _workday_refusal(True, status)
 
     result, requests, browser = _workday_intake(monkeypatch, respond)
     assert result == {"ok": False, "error": "posting_reader_unavailable",
@@ -2271,7 +2272,7 @@ def test_workday_challenge_stops_intake_at_once(monkeypatch, surface):
 
 def test_workday_429_without_challenge_keeps_fallbacks(monkeypatch):
     result, requests, browser = _workday_intake(
-        monkeypatch, lambda request: _workday_429(False))
+        monkeypatch, lambda request: _workday_refusal(False))
     # Detail API, then the page with browser headers, then without, then browser.
     assert len(requests) == 3
     assert browser

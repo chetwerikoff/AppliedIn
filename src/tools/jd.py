@@ -112,8 +112,7 @@ _WORKABLE_WALL_CLOCK = time.time
 
 def _stop_on_challenge(response) -> None:
     """A Workday bot check ends the intake: no further request, no browser."""
-    if (response.status_code == 429
-            and response.headers.get("cf-mitigated") == "challenge"):
+    if response.headers.get("cf-mitigated") == "challenge":
         raise PostingReadUnavailable("Workday answered with a challenge check")
 
 

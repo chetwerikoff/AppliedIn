@@ -4024,7 +4024,8 @@ def _nested(prop):
     _microdata_page(_microdata(
         _TITLE_PROP + f'<div itemprop="about" itemscope/>{_EMPLOYER_META}</div>')),
 ], ids=["omitted-li", "omitted-li-sibling-closed", "omitted-nested-item",
-        "unclosed-posting", "self-closed-item", "no-employer", "no-title", "nested-employer", "nested-title",
+        "unclosed-posting", "self-closed-item", "no-employer", "no-title",
+        "nested-employer", "nested-title",
         "organization-item", "two", "two-nested", "no-link", "other-canonical",
         "other-og-url", "own-url", "own-main-entity"])
 def test_custom_microdata_stays_unresolved(monkeypatch, html):

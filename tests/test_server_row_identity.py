@@ -3925,6 +3925,17 @@ def test_custom_removal_notice_beats_the_description(monkeypatch):
     assert browser == []
 
 
+@pytest.mark.parametrize("brackets", [
+    ("&lt;", "&gt;"), ("&#60;", "&#62;"), ("&#x3C;", "&#x3E;"), ("&amp;#60;", "&amp;#62;"),
+], ids=["named", "decimal", "hex", "nested"])
+def test_custom_description_encoded_hidden_text_does_not_pad(monkeypatch, brackets):
+    description = f"<p>Short.</p><div hidden>{JD_TEXT}</div>"
+    description = description.replace("<", brackets[0]).replace(">", brackets[1])
+    browser = _real_reader(monkeypatch, _described_page(description))
+    jd.fetch_jd_meta(_CUSTOM_URL)
+    assert browser == [_CUSTOM_URL]
+
+
 @pytest.mark.parametrize("encoded", [False, True])
 def test_custom_description_hidden_content_is_removed(monkeypatch, encoded):
     description = f'{_DESCRIPTION}<div style="display:none">{_HIDDEN}</div>'
@@ -3965,15 +3976,22 @@ def _microdata_page(body=None, *, canonicals=(_CUSTOM_URL,), **kwargs):
     _microdata_page(canonicals=(), og_urls=(_CUSTOM_URL,)),
     _microdata_page(_microdata() + f"<template>{_microdata()}</template>"),
     _microdata_page(_microdata(
+        _EMPLOYER_META + _TITLE_PROP + "<ul><li>One<li>Two</ul><p>Open"
+        '<svg><path d="M0"/></svg>')),
+    _microdata_page(_microdata(
         _EMPLOYER_META + _TITLE_PROP
         + '<div itemprop="jobLocation" itemscope><span itemprop="title">Nested</span>'
           '<a itemprop="url" href="/elsewhere">x</a></div>')),
-], ids=["canonical", "og-url", "template-copy", "nested-properties-ignored"])
+], ids=["canonical", "og-url", "template-copy",
+        "omitted-end-tags-without-items", "nested-properties-ignored"])
 def test_custom_microdata_resolves_identity(env, monkeypatch, html):
     _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
     assert server._manual_posting_identity(_CUSTOM_URL) == (
         _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
     assert _apply(env, _CUSTOM_URL).json()["company"] == _CUSTOM_EMPLOYER
+
+
+_ITEM = 'itemscope itemtype="https://schema.org/JobPosting"'
 
 
 def _nested(prop):
@@ -3998,7 +4016,15 @@ def _nested(prop):
     _microdata_page(_microdata(
         _EMPLOYER_META + _TITLE_PROP
         + f'<meta itemprop="mainEntityOfPage" content="{_CUSTOM_URL}">')),
-], ids=["no-employer", "no-title", "nested-employer", "nested-title",
+    _microdata_page(f"<ul><li {_ITEM}>{_TITLE_PROP}<li>{_EMPLOYER_META}</ul>"),
+    _microdata_page(f"<ul><li {_ITEM}>{_TITLE_PROP}<li>{_EMPLOYER_META}</li></ul>"),
+    _microdata_page(f"<div {_ITEM}>{_TITLE_PROP}<ul><li itemprop='about' itemscope>"
+                    f"<li>{_EMPLOYER_META}</ul></div>"),
+    _microdata_page(f"<div {_ITEM}>{_TITLE_PROP}{_EMPLOYER_META}"),
+    _microdata_page(_microdata(
+        _TITLE_PROP + f'<div itemprop="about" itemscope/>{_EMPLOYER_META}</div>')),
+], ids=["omitted-li", "omitted-li-sibling-closed", "omitted-nested-item",
+        "unclosed-posting", "self-closed-item", "no-employer", "no-title", "nested-employer", "nested-title",
         "organization-item", "two", "two-nested", "no-link", "other-canonical",
         "other-og-url", "own-url", "own-main-entity"])
 def test_custom_microdata_stays_unresolved(monkeypatch, html):

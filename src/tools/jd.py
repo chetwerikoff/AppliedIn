@@ -1117,6 +1117,26 @@ class _MicrodataJobPostings(HTMLParser):
         # Open elements: (tag, item scope the element starts, text capture).
         self._stack: list[tuple[str, dict | None, list | None]] = []
         self._template_depth = 0
+        # An item closed without its own end tag: HTML may have ended it
+        # earlier than this stack did, so property ownership is unknown.
+        self.uncertain = False
+
+    def close(self) -> None:
+        super().close()
+        self._drop_from(0)
+
+    def _drop_from(self, index: int, *, closed: int = 0) -> None:
+        """Pop to `index`; `closed` entries there ended with their own tag."""
+        if any(scope is not None for _, scope, _ in self._stack[index + closed:]):
+            self.uncertain = True
+        del self._stack[index:]
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        # HTML ignores the slash outside foreign content: `<div/>` stays open.
+        if tag in {"svg", "math"} or any(name in {"svg", "math"}
+                                         for name, _, _ in self._stack):
+            self.handle_endtag(tag)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "template":
@@ -1166,7 +1186,7 @@ class _MicrodataJobPostings(HTMLParser):
             return
         for index in range(len(self._stack) - 1, -1, -1):
             if self._stack[index][0] == tag:
-                del self._stack[index:]
+                self._drop_from(index, closed=1)
                 break
 
 
@@ -1184,7 +1204,7 @@ def _microdata_job_posting(url: str, html: str, page: _JobHTMLIdentity,
     parser = _MicrodataJobPostings()
     parser.feed(html)
     parser.close()
-    if len(parser.postings) != 1 or parser.postings[0] is None:
+    if parser.uncertain or len(parser.postings) != 1 or parser.postings[0] is None:
         return None
     props = parser.postings[0]
     if "url" in props or "mainEntityOfPage" in props:
@@ -1201,6 +1221,9 @@ def _microdata_job_posting(url: str, html: str, page: _JobHTMLIdentity,
     return {"title": title, "hiringOrganization": employer}
 
 
+_TAG_OPENER_RX = re.compile(r"</?[a-z]", re.I)
+
+
 def _custom_page_description(url: str, html: str, hit: dict) -> dict | None:
     """Guarded posting text from a script-rendered page's own bound JobPosting."""
     if is_removal_notice(hit["text"]):
@@ -1215,9 +1238,13 @@ def _custom_page_description(url: str, html: str, hit: dict) -> dict | None:
         description = posting.get("description")
         if not isinstance(description, str):
             return None
-        # The guard sees hidden elements only in real markup.
-        if re.search(r"&lt;/?[a-z][a-z0-9]*(?:\s|/|&gt;)", description, re.I):
-            description = unescape(description)
+        # The guard sees hidden elements only in real markup. References may
+        # be named, numeric or nested, so compare what decoding reveals.
+        decoded = description
+        while (again := unescape(decoded)) != decoded:
+            decoded = again
+        if len(_TAG_OPENER_RX.findall(decoded)) > len(_TAG_OPENER_RX.findall(description)):
+            description = decoded
         title = posting.get("title")
         recovered = _guarded(hit["title"] or (title if isinstance(title, str) else ""),
                              description, html_variants=[description, html],

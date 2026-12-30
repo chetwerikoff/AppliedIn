@@ -1032,17 +1032,8 @@ _SCHEMA_JOB_POSTING_TYPES = frozenset({
 })
 
 
-def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
-                            same_witness) -> dict | None:
-    """Bind a sole URL-less JobPosting through page-level canonical/og:url links.
-
-    Only custom sources call this with witnesses parsed from the same HTML
-    response as the scripts. Every non-empty page witness must name the
-    requested posting, and the page must hold exactly one JobPosting at any
-    JSON-LD depth; a posting with its own URL witness keeps the explicit rule.
-    """
-    if not page_witnesses or not all(same_witness(value) for value in page_witnesses):
-        return None
+def _all_job_postings(scripts: list[str]) -> list[dict]:
+    """Every JobPosting object at any JSON-LD depth."""
     postings = []
     for raw in scripts:
         queue = [json.loads(raw)]
@@ -1056,9 +1047,187 @@ def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
                 if any(value in _SCHEMA_JOB_POSTING_TYPES for value in kinds):
                     postings.append(item)
                 queue.extend(item.values())
+    return postings
+
+
+def _page_bound_job_posting(scripts: list[str], page_witnesses: list[str],
+                            same_witness) -> dict | None:
+    """Bind a sole URL-less JobPosting through page-level canonical/og:url links.
+
+    Only custom sources call this with witnesses parsed from the same HTML
+    response as the scripts. Every non-empty page witness must name the
+    requested posting, and the page must hold exactly one JobPosting at any
+    JSON-LD depth; a posting with its own URL witness keeps the explicit rule.
+    """
+    if not page_witnesses or not all(same_witness(value) for value in page_witnesses):
+        return None
+    postings = _all_job_postings(scripts)
     if len(postings) != 1 or _job_posting_witnesses(postings[0]):
         return None
     return postings[0]
+
+
+def _posting_witness(url: str, source_identity: dict):
+    """Predicate: does a page-declared URL name the requested posting?"""
+    from core.tracking_identity import _manual_role_identity
+
+    def same_witness(value: object) -> bool:
+        if not isinstance(value, str) or not _same_posting_identity(url, value):
+            return False
+        witness = _manual_role_identity(value)
+        # The reader's generic slug rewrite can hide a different middle
+        # path context. Require the intake grammar's independent identity
+        # too, rather than using matching tail segments as authority.
+        return bool(witness
+                    and witness["ats"] == source_identity["ats"]
+                    and witness["job_id"] == source_identity["job_id"]
+                    and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
+                         or witness["linkedin_id"] == source_identity["linkedin_id"]))
+
+    return same_witness
+
+
+def _custom_job_posting(url: str, page: _JobHTMLIdentity) -> dict | None:
+    """The bound JSON-LD JobPosting of a `custom` page, from one HTML response.
+
+    The single binding rule for both the posting text and the intake identity.
+    Any other source has no binding here.
+    """
+    from core.tracking_identity import _manual_role_identity
+
+    identity = _manual_role_identity(url)
+    if not identity or identity["ats"] != "custom":
+        return None
+    same_witness = _posting_witness(url, identity)
+    posting = _bound_job_posting(page.structured, same_witness)
+    if posting is None and page.page_witnesses:
+        posting = _page_bound_job_posting(
+            page.page_structured, page.page_witnesses, same_witness)
+    return posting
+
+
+class _MicrodataJobPostings(HTMLParser):
+    """Own string properties of every microdata JobPosting outside <template>."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        # One entry per JobPosting element: {property: [values]}, or None
+        # when the element cannot hold its own properties.
+        self.postings: list[dict | None] = []
+        # Open elements: (tag, item scope the element starts, text capture).
+        self._stack: list[tuple[str, dict | None, list | None]] = []
+        self._template_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "template":
+            self._template_depth += 1
+        if self._template_depth and tag != "template":
+            return
+        fields = dict(attrs)
+        owner = next((scope for _, scope, _ in reversed(self._stack)
+                      if scope is not None), None)
+        capture = None
+        for name in (fields.get("itemprop") or "").split():
+            if owner is None or "props" not in owner:
+                continue
+            values = owner["props"].setdefault(name, [])
+            if "itemscope" in fields:
+                values.append(None)  # a nested item is not a string value
+            elif "content" in fields:
+                values.append(fields["content"] or "")
+            elif name == "title" and tag not in _HTML_VOID_TAGS:
+                capture = []
+                values.append(capture)
+            else:
+                values.append(None)
+        scope = None
+        types = (fields.get("itemtype") or "").split()
+        is_posting = any(value in _SCHEMA_JOB_POSTING_TYPES for value in types)
+        if "itemscope" in fields:
+            scope = {}
+            if is_posting and "itemref" not in fields:
+                scope["props"] = {}
+        if is_posting:
+            self.postings.append(scope.get("props") if scope is not None else None)
+        if tag not in _HTML_VOID_TAGS:
+            self._stack.append((tag, scope, capture))
+
+    def handle_data(self, data: str) -> None:
+        if self._template_depth or (self._stack and self._stack[-1][0] in {"script", "style"}):
+            return
+        for _, _, capture in self._stack:
+            if capture is not None:
+                capture.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "template" and self._template_depth:
+            self._template_depth -= 1
+        elif self._template_depth:
+            return
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index][0] == tag:
+                del self._stack[index:]
+                break
+
+
+def _microdata_job_posting(url: str, html: str, page: _JobHTMLIdentity,
+                           source_identity: dict) -> dict | None:
+    """Identity-only evidence for a `custom` page without JSON-LD JobPosting.
+
+    The sole microdata JobPosting is bound by the page-level links, and the
+    employer is only the `content` of its own `hiringOrganization`.
+    """
+    same_witness = _posting_witness(url, source_identity)
+    if (_all_job_postings(page.structured) or not page.page_witnesses
+            or not all(same_witness(value) for value in page.page_witnesses)):
+        return None
+    parser = _MicrodataJobPostings()
+    parser.feed(html)
+    parser.close()
+    if len(parser.postings) != 1 or parser.postings[0] is None:
+        return None
+    props = parser.postings[0]
+    if "url" in props or "mainEntityOfPage" in props:
+        return None
+    titles = props.get("title", [])
+    employers = props.get("hiringOrganization", [])
+    if len(titles) != 1 or len(employers) != 1:
+        return None
+    title, employer = titles[0], employers[0]
+    if isinstance(title, list):
+        title = " ".join("".join(title).split())
+    if not isinstance(employer, str):
+        return None
+    return {"title": title, "hiringOrganization": employer}
+
+
+def _custom_page_description(url: str, html: str, hit: dict) -> dict | None:
+    """Guarded posting text from a script-rendered page's own bound JobPosting."""
+    if is_removal_notice(hit["text"]):
+        return None
+    try:
+        page = _JobHTMLIdentity()
+        page.feed(html)
+        page.close()
+        posting = _custom_job_posting(url, page)
+        if posting is None:
+            return None
+        description = posting.get("description")
+        if not isinstance(description, str):
+            return None
+        # The guard sees hidden elements only in real markup.
+        if re.search(r"&lt;/?[a-z][a-z0-9]*(?:\s|/|&gt;)", description, re.I):
+            description = unescape(description)
+        title = posting.get("title")
+        recovered = _guarded(hit["title"] or (title if isinstance(title, str) else ""),
+                             description, html_variants=[description, html],
+                             source_required=True, source_complete=True)
+    except (ValueError, TypeError, AssertionError, RecursionError):
+        return None
+    if (not pg.valid(recovered["text"], recovered["posting_guard"])
+            or len(recovered["text"]) < 400):
+        return None
+    return {**hit, **recovered}
 
 
 def _ashby_page_posting(url: str, scripts: list[str], same_witness) -> dict | None:
@@ -1868,7 +2037,11 @@ def fetch_jd_meta(url: str, kind: str = "jd") -> dict:
         recovered = _workday_page_description(url, html, hit)
         if recovered is not None:
             return keep_refusal(recovered)
-    if len(hit["text"]) < 400:
+    described = (_custom_page_description(url, html, hit)
+                 if same_source and len(hit["text"]) < 400 else None)
+    if described is not None:
+        hit = described
+    elif len(hit["text"]) < 400:
         try:
             seen = _from_chrome(url, kind)
         except PostingReadUnavailable as exc:

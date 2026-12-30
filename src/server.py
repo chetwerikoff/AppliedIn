@@ -814,8 +814,7 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
         if not source_identity:
             return "", ""
         workday = source_identity["ats"] == "workday"
-        page_witnesses: list[str] = []
-        page_scripts: list[str] = []
+        parser = None
         if scripts is None:
             if workday:
                 page = jd._workday_http_page(url)
@@ -840,34 +839,19 @@ def _manual_posting_identity(url: str, *, scripts: list[str] | None = None) -> t
             parser.feed(html)
             parser.close()
             scripts = parser.structured
-            page_witnesses = parser.page_witnesses
-            page_scripts = parser.page_structured
         if workday:
             posting = jd._workday_page_posting(url, scripts)
             return (_manual_identity_pair(posting["hiringOrganization"]["name"], posting["title"])
                     if posting is not None else ("", ""))
 
-        def same_witness(value: object) -> bool:
-            if not isinstance(value, str) or not jd._same_posting_identity(url, value):
-                return False
-            witness = _manual_role_identity(value)
-            # The reader's generic slug rewrite can hide a different middle
-            # path context. Require the intake grammar's independent identity
-            # too, rather than using matching tail segments as authority.
-            return bool(witness
-                        and witness["ats"] == source_identity["ats"]
-                        and witness["job_id"] == source_identity["job_id"]
-                        and (not witness["linkedin_id"] or not source_identity["linkedin_id"]
-                             or witness["linkedin_id"] == source_identity["linkedin_id"]))
-
+        same_witness = jd._posting_witness(url, source_identity)
         if source_identity["ats"] == "ashby":
             posting = jd._ashby_page_posting(url, scripts, same_witness)
+        elif source_identity["ats"] == "custom" and parser is not None:
+            posting = (jd._custom_job_posting(url, parser)
+                       or jd._microdata_job_posting(url, html, parser, source_identity))
         else:
             posting = jd._bound_job_posting(scripts, same_witness)
-            if (posting is None and source_identity["ats"] == "custom"
-                    and page_witnesses):
-                posting = jd._page_bound_job_posting(
-                    page_scripts, page_witnesses, same_witness)
         if posting is None:
             return "", ""
         return _manual_identity_pair(posting.get("hiringOrganization"), posting.get("title"))

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import sys
 from copy import deepcopy
+from html import escape
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -3858,3 +3859,171 @@ def test_custom_page_level_witness_dedupe_and_applied_duplicate(
     assert applied == {"ok": False, "error": "duplicate_application"}
     assert env.tracking.rows == before
     assert len(env.tracking.rows) == 1
+
+
+# #499: a script-rendered custom page takes its text from the bound JSON-LD
+# JobPosting; a microdata JobPosting is identity evidence only.
+_DESCRIPTION = "<p>" + JD_TEXT + "</p>"
+_HIDDEN = "Secret zebra marker sentence nobody can see"
+
+
+def _described_page(description=_DESCRIPTION, *, body="", postings=None, **kwargs):
+    if postings is None:
+        postings = [{**_custom_posting(url=_CUSTOM_URL), "description": description}]
+    return _custom_page(postings=postings, body=body, heading="", **kwargs)
+
+
+def _real_reader(monkeypatch, html, *, url=_CUSTOM_URL):
+    browser = []
+
+    def chrome(requested, kind):
+        browser.append(requested)
+
+    _serve_custom_page(monkeypatch, url, html)
+    monkeypatch.setattr(jd, "fetch_jd_meta", _REAL_FETCH_JD_META)
+    monkeypatch.setattr(jd, "_from_chrome", chrome)
+    return browser
+
+
+@pytest.mark.parametrize("page_bound", [False, True])
+def test_custom_description_is_the_text_without_browser(env, monkeypatch, page_bound):
+    html = (_described_page(
+        postings=[{**_custom_posting(), "description": _DESCRIPTION}],
+        canonicals=[_CUSTOM_URL]) if page_bound else _described_page())
+    browser = _real_reader(monkeypatch, html)
+    result = _apply(env, _CUSTOM_URL).json()
+    assert result["ok"] is True
+    assert (result["company"], result["title"]) == (_CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    reads = [jd.fetch_jd_meta(_CUSTOM_URL, kind=kind) for kind in ("jd", "jd_sweep")]
+    assert reads[0]["text"] == reads[1]["text"] == JD_TEXT.strip()
+    assert reads[0]["posting_guard"]["source_verified"] is True
+    assert browser == []
+
+
+@pytest.mark.parametrize("html", [
+    _described_page(""),
+    _described_page(None),
+    _described_page("<p>Too short.</p>"),
+    _described_page(f"<p>Short.</p><div hidden>{JD_TEXT}</div>"),
+    _described_page(postings=[{**_custom_posting(url=_CUSTOM_OTHER_URL),
+                               "description": _DESCRIPTION}]),
+    _described_page(postings=[{**_custom_posting(), "description": _DESCRIPTION}] * 2,
+                    canonicals=[_CUSTOM_URL]),
+    _described_page(postings=[]) + '<script type="application/ld+json">{bad</script>',
+], ids=["empty", "missing", "short", "hidden-only", "other-url", "two", "malformed"])
+def test_custom_description_keeps_browser_fallback(monkeypatch, html):
+    browser = _real_reader(monkeypatch, html)
+    jd.fetch_jd_meta(_CUSTOM_URL)
+    assert browser == [_CUSTOM_URL]
+
+
+def test_custom_removal_notice_beats_the_description(monkeypatch):
+    notice = "This job is no longer available."
+    browser = _real_reader(monkeypatch, _described_page(body=notice))
+    meta = jd.fetch_jd_meta(_CUSTOM_URL)
+    assert jd.is_removal_notice(meta["text"])
+    assert browser == []
+
+
+@pytest.mark.parametrize("encoded", [False, True])
+def test_custom_description_hidden_content_is_removed(monkeypatch, encoded):
+    description = f'{_DESCRIPTION}<div style="display:none">{_HIDDEN}</div>'
+    if encoded:
+        description = escape(description)
+    browser = _real_reader(monkeypatch, _described_page(description))
+    meta = jd.fetch_jd_meta(_CUSTOM_URL)
+    assert meta["text"] == JD_TEXT.strip()
+    assert "hidden_html" in meta["posting_guard"]["reasons"]
+    assert browser == []
+
+
+def test_non_custom_short_page_still_uses_browser(monkeypatch):
+    url = "https://www.linkedin.com/jobs/view/1234567890"
+    html = _described_page(
+        postings=[{**_custom_posting(url=url), "description": _DESCRIPTION}])
+    browser = _real_reader(monkeypatch, html, url=url)
+    jd.fetch_jd_meta(url)
+    assert browser == [url]
+
+
+_EMPLOYER_META = f'<meta itemprop="hiringOrganization" content="{_CUSTOM_EMPLOYER}">'
+_TITLE_PROP = f'<h1 itemprop="title">{_CUSTOM_TITLE}</h1>'
+
+
+def _microdata(inner=_EMPLOYER_META + _TITLE_PROP):
+    return ('<div itemscope itemtype="https://schema.org/JobPosting">'
+            f'{inner}<div itemprop="description"><p>{JD_TEXT}</p><br></div></div>')
+
+
+def _microdata_page(body=None, *, canonicals=(_CUSTOM_URL,), **kwargs):
+    return _custom_page(canonicals=canonicals,
+                        body=_microdata() if body is None else body, **kwargs)
+
+
+@pytest.mark.parametrize("html", [
+    _microdata_page(),
+    _microdata_page(canonicals=(), og_urls=(_CUSTOM_URL,)),
+    _microdata_page(_microdata() + f"<template>{_microdata()}</template>"),
+    _microdata_page(_microdata(
+        _EMPLOYER_META + _TITLE_PROP
+        + '<div itemprop="jobLocation" itemscope><span itemprop="title">Nested</span>'
+          '<a itemprop="url" href="/elsewhere">x</a></div>')),
+], ids=["canonical", "og-url", "template-copy", "nested-properties-ignored"])
+def test_custom_microdata_resolves_identity(env, monkeypatch, html):
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == (
+        _CUSTOM_EMPLOYER, _CUSTOM_TITLE)
+    assert _apply(env, _CUSTOM_URL).json()["company"] == _CUSTOM_EMPLOYER
+
+
+def _nested(prop):
+    return f'<div itemprop="about" itemscope>{prop}</div>'
+
+
+@pytest.mark.parametrize("html", [
+    _microdata_page(_microdata(_TITLE_PROP)),
+    _microdata_page(_microdata(_EMPLOYER_META)),
+    _microdata_page(_microdata(_TITLE_PROP + _nested(_EMPLOYER_META))),
+    _microdata_page(_microdata(_EMPLOYER_META + _nested(_TITLE_PROP))),
+    _microdata_page(_microdata(
+        _TITLE_PROP + '<div itemprop="hiringOrganization" itemscope>'
+        f'<span itemprop="name">{_CUSTOM_EMPLOYER}</span></div>')),
+    _microdata_page(_microdata() + _microdata()),
+    _microdata_page(_microdata(_EMPLOYER_META + _TITLE_PROP + _microdata())),
+    _microdata_page(canonicals=()),
+    _microdata_page(canonicals=(_CUSTOM_OTHER_URL,)),
+    _microdata_page(og_urls=(_CUSTOM_OTHER_URL,)),
+    _microdata_page(_microdata(
+        _EMPLOYER_META + _TITLE_PROP + f'<a itemprop="url" href="{_CUSTOM_URL}">x</a>')),
+    _microdata_page(_microdata(
+        _EMPLOYER_META + _TITLE_PROP
+        + f'<meta itemprop="mainEntityOfPage" content="{_CUSTOM_URL}">')),
+], ids=["no-employer", "no-title", "nested-employer", "nested-title",
+        "organization-item", "two", "two-nested", "no-link", "other-canonical",
+        "other-og-url", "own-url", "own-main-entity"])
+def test_custom_microdata_stays_unresolved(monkeypatch, html):
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+
+
+def test_custom_microdata_needs_the_requested_final_url(monkeypatch):
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, _microdata_page(),
+                       effective=_CUSTOM_OTHER_URL)
+    assert server._manual_posting_identity(_CUSTOM_URL) == ("", "")
+
+
+@pytest.mark.parametrize(("posting", "expected"), [
+    (_custom_posting(url=_CUSTOM_URL, employer=_CUSTOM_OTHER_EMPLOYER),
+     (_CUSTOM_OTHER_EMPLOYER, _CUSTOM_TITLE)),
+    (_custom_posting(url=_CUSTOM_OTHER_URL), ("", "")),
+], ids=["bound", "unbound"])
+def test_custom_json_ld_posting_ignores_microdata(monkeypatch, posting, expected):
+    html = _microdata_page(postings=[posting])
+    _serve_custom_page(monkeypatch, _CUSTOM_URL, html)
+    assert server._manual_posting_identity(_CUSTOM_URL) == expected
+
+
+def test_microdata_is_not_read_for_other_sources(monkeypatch):
+    url = "https://www.linkedin.com/jobs/view/1234567890"
+    _serve_custom_page(monkeypatch, url, _microdata_page(canonicals=(url,)))
+    assert server._manual_posting_identity(url) == ("", "")
